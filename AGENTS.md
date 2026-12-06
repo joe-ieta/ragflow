@@ -6,6 +6,8 @@ It is structured to follow GitHub Copilot's [customization guidelines](https://d
 ## 0. Fork Branches and Documentation
 
 - Use `agentic-rag`, the default branch of the `joe-ieta/ragflow` fork (`origin`), for project development and releases. Start project topic branches from `agentic-rag` and target it when opening project pull requests.
+- The [branch protection ruleset](https://github.com/joe-ieta/ragflow/rules/28865639) requires the GitHub Actions `scaffold` job from `Agentic RAG checks` to pass before merging a pull request into `agentic-rag`. Verify the result for the latest PR commit before merging.
+- The `scaffold` job runs Lefthook pre-commit in read-only mode on changed files that remain in the checkout. Push checks use the full push range. PR checks compare the proposed merge result with the target branch. The job also runs the project development checks.
 - Keep local `main` an upstream mirror of `infiniflow/ragflow` (`upstream/main`). Sync it with fast-forward updates only. The fork's `origin/main` preserves the earlier fork history. Keep project commits on the fork development line.
 - Adopt upstream changes on a separate integration branch based on `agentic-rag`. Record the upstream commit being integrated and validate the affected components before merging into `agentic-rag`.
 - Keep project-specific design, research, development and release documents under `docs/agentic-rag/`. Update its [index](docs/agentic-rag/README.md) when adding or moving a document. Keep shared RAGFlow guides in their existing directories.
@@ -110,10 +112,9 @@ docker compose -f docker-compose.yml up -d
   cd web
   npm run lint
   ```
-- **Git Hooks**: Run this once after the first clone to enable local Git hooks.
+- **Git Hooks**. Run `lefthook install` after cloning. To run the local pre-commit checks manually, stage the files you intend to commit and run the following command.
   ```bash
-  lefthook install
-  lefthook run pre-commit --all-files
+  lefthook run pre-commit
   ```
 
 ## 6. Local Release Packaging
