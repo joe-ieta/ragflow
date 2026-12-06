@@ -2,15 +2,18 @@
 
 Use this file as the local operating guide for the current codebase. Prefer the code and the current AGENTS.md over any older convention or remembered project shape.
 
-## Fork Branches and Documentation
+## Repository Upstream and Branch Policy
 
-- Use `agentic-rag`, the default branch of the `joe-ieta/ragflow` fork (`origin`), for project development and releases. Start project topic branches from `agentic-rag` and target it when opening project pull requests.
-- The [branch protection ruleset](https://github.com/joe-ieta/ragflow/rules/28865639) requires the GitHub Actions `scaffold` job from `Agentic RAG checks` to pass before merging a pull request into `agentic-rag`. Verify the result for the latest PR commit before merging.
-- The `scaffold` job runs Lefthook in read-only mode on changed files that remain in the checkout. Push checks use the full push range. PR checks compare the proposed merge result with the target branch. When the event introduces the pinned upstream release, Lefthook checks event files that differ from that release. The job also runs the project development checks.
-- Keep local `main` an upstream mirror of `infiniflow/ragflow` (`upstream/main`). Sync it with fast-forward updates only. The fork's `origin/main` preserves the earlier fork history. Keep project commits on the fork development line.
-- Adopt upstream changes on a separate integration branch based on `agentic-rag`. Record the upstream commit being integrated and validate the affected components before merging into `agentic-rag`.
+- The only upstream is `https://github.com/joe-ieta/ragflow.git`, configured as the `upstream` remote. The former RAGFlow official upstream (`infiniflow/ragflow`) is no longer tracked. Do not fetch, merge, or base project work on it.
+- `agentic-rag` is the upstream default branch and the project development branch. It is the required base and PR target for all project work.
+- Local `main` mirrors `upstream/main`; local `agentic-rag` mirrors `upstream/agentic-rag`. Sync both with fast-forward updates only. Do not add project commits to these mirror branches.
+- `origin` is the optional Gitee mirror, not the upstream. It is not the source of truth and must not be used as a merge source.
+- Never commit or push directly to the upstream branches `agentic-rag` or `main`. All changes must be submitted through a pull request from a topic branch; upstream review and merge decide acceptance. Do not merge the PR yourself unless the user explicitly asks.
+- Start every change from the latest `upstream/agentic-rag`, create a topic branch, push only that topic branch to a writable remote, and open a PR against `joe-ieta/ragflow:agentic-rag`.
+- The [branch protection ruleset](https://github.com/joe-ieta/ragflow/rules/28865639) requires the GitHub Actions `scaffold` job from `Agentic RAG checks` to pass before merging. Verify the result for the latest PR commit.
+- The `scaffold` job runs Lefthook in read-only mode on changed files that remain in the checkout. Push checks use the full push range. PR checks compare the proposed merge result with the target branch. The job also runs the project development checks.
 - Keep project-specific design, research, development and release documents under `docs/agentic-rag/`. Update its [index](docs/agentic-rag/README.md) when adding or moving a document. Keep shared RAGFlow guides in their existing directories.
-- Follow the [development and upstream sync guide](docs/agentic-rag/02-development.md) and run `pwsh -NoProfile -File tools/agentic-rag/check.ps1` from the repository root before merging project changes.
+- Follow the [development and upstream sync guide](docs/agentic-rag/02-development.md) and run `pwsh -NoProfile -File tools/agentic-rag/check.ps1` from the repository root before opening a PR.
 
 ## Core Stance
 - Treat legacy code as liability, not as a compatibility target.
