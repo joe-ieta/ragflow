@@ -11,8 +11,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $projectBranch = & git -C $repo branch --show-current
-if ($LASTEXITCODE -ne 0 -or $projectBranch -cne 'agentic-rag') {
-    throw 'Build candidates from the agentic-rag branch.'
+if ($LASTEXITCODE -ne 0 -or $projectBranch -cne 'dev') {
+    throw 'Build candidates from the dev branch.'
 }
 $commit = & git -C $repo rev-parse --verify HEAD
 if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-f]{40}$') {
