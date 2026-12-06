@@ -11,11 +11,63 @@ permissions:
 
 jobs:
   scaffold:
+    if: github.event_name != 'push' || !github.event.deleted
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
         with:
+          fetch-depth: 0
           persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Install pre-commit tools
+        run: |
+          python -m pip install PyYAML==6.0.3 ruff==0.14.14
+          npm install --prefix "$RUNNER_TEMP/lefthook" --ignore-scripts --no-audit --no-fund lefthook@1.13.6
+          echo "$RUNNER_TEMP/lefthook/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Run Lefthook on changed files
+        shell: bash
+        env:
+          PUSH_BEFORE: ${{ github.event.before }}
+          FIRST_PUSHED_COMMIT: ${{ github.event.commits[0].id }}
+          LEFTHOOK_CHECK_ONLY: '1'
+          npm_config_ignore_scripts: 'true'
+        run: |
+          changed_files=$(mktemp)
+          trap 'rm -f "$changed_files"' EXIT
+
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            # Checkout uses GitHub's PR merge commit. Its first parent is the base.
+            base=$(git rev-parse HEAD^1)
+          elif [[ "$PUSH_BEFORE" =~ ^0+$ ]]; then
+            if [[ -z "$FIRST_PUSHED_COMMIT" ]]; then
+              echo 'The new branch push contains no commits to check.'
+              exit 0
+            fi
+            base=$(git rev-parse --verify "$FIRST_PUSHED_COMMIT^" 2>/dev/null) || base=$(git hash-object -t tree --stdin </dev/null)
+          else
+            base=$PUSH_BEFORE
+            if ! git cat-file -e "$base^{commit}"; then
+              git fetch --no-tags origin "$base"
+            fi
+          fi
+
+          git diff --name-only -z --no-renames --diff-filter=AMT "$base" HEAD -- > "$changed_files"
+          if [[ ! -s "$changed_files" ]]; then
+            echo 'No changed files remain in the checkout.'
+            exit 0
+          fi
+          LEFTHOOK_CHANGED_FILES="$changed_files" lefthook run pre-commit --files-from-stdin --no-auto-install --no-stage-fixed < "$changed_files"
+          git diff --exit-code HEAD --
       - name: Validate the development scaffold
         shell: pwsh
         run: ./tools/agentic-rag/check.ps1

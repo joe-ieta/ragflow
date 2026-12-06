@@ -42,6 +42,6 @@ git switch agentic-rag
 pwsh -NoProfile -File tools/agentic-rag/check.ps1
 ```
 
-检查覆盖 Git 差异格式、PowerShell 脚本语法、预核样例的 JSON Schema 校验和基线 Compose 配置解析。仅检查文档和契约时，可传 `-SkipCompose`。分支推送和以该分支为目标的 PR 会运行独立的项目检查工作流。
+检查覆盖 Git 差异格式、PowerShell 脚本语法、预核样例的 JSON Schema 校验和基线 Compose 配置解析。仅检查文档和契约时，可传 `-SkipCompose`。推送到 `agentic-rag` 或提交以它为目标的 PR 时，`Agentic RAG checks` 会运行这些检查，并以只读模式运行 Lefthook pre-commit。推送检查整个推送范围内的改动文件。PR 检查合并结果相对于目标分支的改动文件。已删除文件会被跳过。
 
 运行应用级测试时，按仓库根目录 [AGENTS.md](../../AGENTS.md) 安装 Python 3.13、uv 和前端依赖。涉及运行时的变更再按影响范围运行后端、前端或容器检查。真实付款流程接入前，用合成数据与历史样本覆盖缺签署件、版本冲突、部分验收、重复计付、来源超时和越权拒绝。

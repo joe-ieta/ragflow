@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import re
 import subprocess
 import sys
@@ -23,14 +24,8 @@ def _read_bytes(path: Path) -> bytes:
     return path.read_bytes()
 
 
-def _staged_paths() -> list[Path]:
-    proc = subprocess.run(
-        ["git", "diff", "--cached", "--name-only", "--diff-filter=ACMR"],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return [Path(line) for line in proc.stdout.splitlines() if line]
+def _git_paths(*args: str) -> bytes:
+    return subprocess.check_output(["git", *args, "-z"])
 
 
 def _report(errors: list[str]) -> int:
@@ -146,19 +141,15 @@ def check_symlinks(paths: list[Path], fix: bool = False) -> int:
     return _report(errors)
 
 
-def check_case_conflicts(_: list[Path], fix: bool = False) -> int:
-    proc = subprocess.run(
-        ["git", "ls-files"],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
+def check_case_conflicts(paths: list[Path], fix: bool = False) -> int:
+    changed = {path.as_posix() for path in paths} if os.environ.get("LEFTHOOK_CHANGED_FILES") else None
     seen: dict[str, str] = {}
     errors: list[str] = []
-    for path in proc.stdout.splitlines():
+    for name in _git_paths("ls-files").split(b"\0"):
+        path = os.fsdecode(name)
         lowered = path.lower()
         other = seen.get(lowered)
-        if other and other != path:
+        if other and other != path and (changed is None or other in changed or path in changed):
             errors.append(f"case conflict: {other} <-> {path}")
         seen[lowered] = path
     return _report(errors)
@@ -230,7 +221,9 @@ def main() -> int:
         print(f"usage: {sys.argv[0]} <{'|'.join(valid)}> [--fix]", file=sys.stderr)
         return 2
     fix = len(args) == 2
-    paths = _staged_paths()
+    changed_files = os.environ.get("LEFTHOOK_CHANGED_FILES")
+    selected = Path(changed_files).read_bytes() if changed_files else _git_paths("diff", "--cached", "--name-only", "--diff-filter=ACMR")
+    paths = [Path(os.fsdecode(name)) for name in selected.split(b"\0") if name]
     return CHECKS[args[0]](paths, fix=fix)
 
 
