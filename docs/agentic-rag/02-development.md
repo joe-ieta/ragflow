@@ -21,6 +21,10 @@ git switch agentic-rag
 
 同步前运行 `git status --short --branch` 和 `git worktree list`，确认待保留的改动已归入开发分支，并且 `main` 可安全切换。同步后用 `git rev-list --left-right --count main...upstream/main` 核对两侧均为 `0`。准备吸收上游时，从 `agentic-rag` 建立单独的集成分支，在该分支合并显式记录的上游提交或摘取选定修复。复核解析、检索和 Agent API 契约、数据库迁移、文档引擎、镜像构建与共享基础环境，再把已验证的改动合入 `agentic-rag`。项目变更和发布标签归项目 fork。
 
+## 分支保护与合并
+
+从最新的 `origin/agentic-rag` 建立开发分支，提交以 `agentic-rag` 为目标的 PR。[GitHub 分支保护规则](https://github.com/joe-ieta/ragflow/rules/28865639)要求 GitHub Actions 的 `Agentic RAG checks / scaffold` 通过后才能合并。在 PR 的 **Checks** 页确认最新提交对应的作业通过。发现失败时修复并重新推送，等待新一轮检查通过后再合并。
+
 ## 目录与依赖边界
 
 | 位置 | 职责 |
@@ -36,12 +40,16 @@ git switch agentic-rag
 
 ## 开发验证
 
+首次克隆后运行 `lefthook install` 注册本地 Git 钩子。暂存本次要提交的文件后，可运行 `lefthook run pre-commit` 预检。配置了自动修复的本地检查可以修复并重新暂存文件。
+
 在仓库根目录运行本地检查。需要 PowerShell 7.4+、Git 和 Docker Compose。
 
 ```powershell
 pwsh -NoProfile -File tools/agentic-rag/check.ps1
 ```
 
-检查覆盖 Git 差异格式、PowerShell 脚本语法、预核样例的 JSON Schema 校验和基线 Compose 配置解析。仅检查文档和契约时，可传 `-SkipCompose`。推送到 `agentic-rag` 或提交以它为目标的 PR 时，`Agentic RAG checks` 会运行这些检查，并以只读模式运行 Lefthook pre-commit。推送检查整个推送范围内的改动文件。PR 检查合并结果相对于目标分支的改动文件。已删除文件会被跳过。
+检查覆盖 Git 差异格式、PowerShell 脚本语法、预核样例的 JSON Schema 校验和基线 Compose 配置解析。仅检查文档和契约时，可传 `-SkipCompose`。
+
+推送到 `agentic-rag` 或提交以它为目标的 PR 时，[`scaffold` 作业](../../.github/workflows/agentic-rag-check.yml)先以只读模式运行 Lefthook pre-commit，再运行上述项目检查。推送检查整个推送范围内的改动文件。PR 检查合并结果相对于目标分支的改动文件。Lefthook 跳过已删除文件，并禁用自动修复和暂存。
 
 运行应用级测试时，按仓库根目录 [AGENTS.md](../../AGENTS.md) 安装 Python 3.13、uv 和前端依赖。涉及运行时的变更再按影响范围运行后端、前端或容器检查。真实付款流程接入前，用合成数据与历史样本覆盖缺签署件、版本冲突、部分验收、重复计付、来源超时和越权拒绝。
