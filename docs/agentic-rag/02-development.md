@@ -6,8 +6,9 @@
 | --- | --- |
 | `upstream/main` | RAGFlow 官方代码。远端为 `infiniflow/ragflow` |
 | 本地 `main` | 只跟踪 `upstream/main`，同步使用 fast-forward |
-| 本地 `agentic-rag` | 领域项目开发和独立发布。起点为原定制分支提交 `3facaf2f1`，保留三笔本地发布定制 |
-| `origin` | 项目 fork `joe-ieta/ragflow`。经批准发布分支时使用 `origin/agentic-rag` |
+| 本地 `agentic-rag` | 跟踪 `origin/agentic-rag`，用于领域项目开发和独立发布。起点为原定制分支提交 `3facaf2f1`，保留三笔发布定制 |
+| `origin/agentic-rag` | 项目 fork `joe-ieta/ragflow` 的默认分支，新克隆默认检出此分支，项目 PR 以此为目标 |
+| `origin/main` | 项目 fork 的历史分支，保留迁移前的提交记录 |
 
 最初的分支基线对应本项目 0.26.3 版本线。官方 `main` 可能跨越多个版本，先将官方跟踪更新至目标提交，再由项目单独决定升级窗口。
 
@@ -18,7 +19,7 @@ git merge --ff-only upstream/main
 git switch agentic-rag
 ```
 
-同步前检查工作区和工作树占用。准备吸收上游时，从 `agentic-rag` 建立单独的集成分支，在该分支合并显式记录的上游提交或摘取选定修复。复核解析、检索和 Agent API 契约、数据库迁移、文档引擎、镜像构建与共享基础环境，再把已验证的改动合入 `agentic-rag`。项目变更和发布标签归项目 fork。
+同步前运行 `git status --short --branch` 和 `git worktree list`，确认待保留的改动已归入开发分支，并且 `main` 可安全切换。同步后用 `git rev-list --left-right --count main...upstream/main` 核对两侧均为 `0`。准备吸收上游时，从 `agentic-rag` 建立单独的集成分支，在该分支合并显式记录的上游提交或摘取选定修复。复核解析、检索和 Agent API 契约、数据库迁移、文档引擎、镜像构建与共享基础环境，再把已验证的改动合入 `agentic-rag`。项目变更和发布标签归项目 fork。
 
 ## 目录与依赖边界
 
@@ -28,6 +29,8 @@ git switch agentic-rag
 | `agentic_rag/contracts/` | 领域接口契约、样例回包和后续兼容性约定 |
 | `tools/agentic-rag/` | 本地验证、发布计划和候选镜像构建 |
 | `agent/`、`rag/`、`deepdoc/`、`api/`、`web/` | 现有运行时。领域扩展经 API、适配器或工具契约接入 |
+
+领域项目新增或迁移文档后，更新本目录的[文档索引](README.md)。RAGFlow 通用文档沿用 `docs/` 下既有分类。
 
 当前骨架以「付款送审预核」为首个边界。先确定申请行、里程碑、验收批的关系，以及合同、ERP、质量和档案的权威字段。实现顺序为 **业务只读适配 → 授权文档范围 → 证据核验 → 规则求值 → Agent 解释**。预核输出使用结构化契约；后续受控动作经既有流程和业务服务执行。
 
