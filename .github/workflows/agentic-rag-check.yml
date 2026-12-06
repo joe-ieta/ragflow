@@ -2,9 +2,9 @@ name: Agentic RAG checks
 
 on:
   push:
-    branches: [agentic-rag]
+    branches: [dev]
   pull_request:
-    branches: [agentic-rag]
+    branches: [dev]
 
 permissions:
   contents: read

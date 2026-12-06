@@ -4,7 +4,7 @@
 
 ## 构建候选包
 
-在 `agentic-rag` 上提交候选源码，准备 Docker Buildx、Compose、支持 `docker image save --platform` 的 Docker Engine、PowerShell 7.4+ 和可读取 Docker tar 的 `tar`。构建器需能执行 `linux/amd64`、`linux/arm64`。在专用构建宿主机串行执行，因为基线 Dockerfile 通过共享标签 `infiniflow/ragflow_deps:latest` 装载构建资源。
+候选源码合入 `dev` 后，准备 Docker Buildx、Compose、支持 `docker image save --platform` 的 Docker Engine、PowerShell 7.4+ 和可读取 Docker tar 的 `tar`。构建器需能执行 `linux/amd64`、`linux/arm64`。在专用构建宿主机串行执行，因为基线 Dockerfile 通过共享标签 `infiniflow/ragflow_deps:latest` 装载构建资源。
 
 ```powershell
 pwsh -NoProfile -File tools/agentic-rag/check.ps1
@@ -18,7 +18,7 @@ uv run deps/download_deps.py
 pwsh -NoProfile -File tools/agentic-rag/build-release.ps1 -Version 0.1.0
 ```
 
-脚本从干净的 `agentic-rag` 构建。依次准备同架构构建资源镜像、构建应用、导出单架构 tar、检查 OS、架构和源码提交标签并计算 SHA-256。候选物位于 `target/agentic-rag/<版本>-<短提交>/`。目录中的 `linux-amd64` 和 `linux-arm64` 分别保存应用镜像。两个镜像均验证完成后才生成 `release-manifest.json`。同路径已有文件时停止，失败目录可移出并保留以便诊断，之后重新构建。
+脚本从工作区干净的 `dev` 分支构建。依次准备同架构构建资源镜像、构建应用、导出单架构 tar、检查 OS、架构和源码提交标签并计算 SHA-256。候选物位于 `target/agentic-rag/<版本>-<短提交>/`。目录中的 `linux-amd64` 和 `linux-arm64` 分别保存应用镜像。两个镜像均验证完成后才生成 `release-manifest.json`。同路径已有文件时停止，失败目录可移出并保留以便诊断，之后重新构建。
 
 ## 验收与交付
 

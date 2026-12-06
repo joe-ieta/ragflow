@@ -4,11 +4,11 @@ Use this file as the local operating guide for the current codebase. Prefer the 
 
 ## Fork Branches and Documentation
 
-- Use `agentic-rag`, the default branch of the `joe-ieta/ragflow` fork (`origin`), for project development and releases. Start project topic branches from `agentic-rag` and target it when opening project pull requests.
-- The [branch protection ruleset](https://github.com/joe-ieta/ragflow/rules/28865639) requires the GitHub Actions `scaffold` job from `Agentic RAG checks` to pass before merging a pull request into `agentic-rag`. Verify the result for the latest PR commit before merging.
+- Use `dev`, the default branch of the `joe-ieta/ragflow` fork (`origin`), for project development and releases. Start project topic branches from `dev` and target it when opening project pull requests.
+- The [branch protection ruleset](https://github.com/joe-ieta/ragflow/rules/28865639) requires the GitHub Actions `scaffold` job from `Agentic RAG checks` to pass before merging a pull request into `dev`. Verify the result for the latest PR commit before merging.
 - The `scaffold` job runs Lefthook in read-only mode on changed files that remain in the checkout. Push checks use the full push range. PR checks compare the proposed merge result with the target branch. When the event introduces the pinned upstream release, Lefthook checks event files that differ from that release. The job also runs the project development checks.
 - Keep local `main` an upstream mirror of `infiniflow/ragflow` (`upstream/main`). Sync it with fast-forward updates only. The fork's `origin/main` preserves the earlier fork history. Keep project commits on the fork development line.
-- Adopt upstream changes on a separate integration branch based on `agentic-rag`. Record the upstream commit being integrated and validate the affected components before merging into `agentic-rag`.
+- Adopt upstream changes on a separate integration branch based on `dev`. Record the upstream commit being integrated and validate the affected components before merging into `dev`.
 - Keep project-specific design, research, development and release documents under `docs/agentic-rag/`. Update its [index](docs/agentic-rag/README.md) when adding or moving a document. Keep shared RAGFlow guides in their existing directories.
 - Follow the [development and upstream sync guide](docs/agentic-rag/02-development.md) and run `pwsh -NoProfile -File tools/agentic-rag/check.ps1` from the repository root before merging project changes.
 
