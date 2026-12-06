@@ -17,15 +17,18 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
-	"regexp"
-	"strings"
 
 	"ragflow/internal/common"
 	"ragflow/internal/entity"
 	modelModule "ragflow/internal/entity/models"
+	"ragflow/internal/permission"
 	"ragflow/internal/service"
+	"regexp"
+	"strings"
+	"time"
 )
 
 type mindMapRunConfig struct {
@@ -33,26 +36,31 @@ type mindMapRunConfig struct {
 	KbIDs         common.StringSlice
 	SearchID      string
 	SearchConfig  map[string]interface{}
-	AuthUserID    string
 	ModelTenantID string
 	ChunkSvc      service.Retriever
-	LLM           *service.ModelProviderService
+	LLM           *service.ModelFactory
 	TenantSvc     *service.TenantService
 }
 
-func runMindMap(config mindMapRunConfig) (mindMapNode, error) {
+func runMindMap(ctx context.Context, config mindMapRunConfig) (mindMapNode, error) {
 	if config.ChunkSvc == nil {
 		return mindMapNode{}, fmt.Errorf("chunk service not configured")
 	}
 	if config.LLM == nil {
 		return mindMapNode{}, fmt.Errorf("LLM not configured")
 	}
+	if permission.UserIDFromContext(ctx) == "" {
+		return mindMapNode{}, permission.ErrUnauthenticated
+	}
 	modelTenantID := config.ModelTenantID
 	if modelTenantID == "" {
-		modelTenantID = config.AuthUserID
+		modelTenantID = permission.TenantIDFromContext(ctx)
+		if modelTenantID == "" {
+			modelTenantID = permission.UserIDFromContext(ctx)
+		}
 	}
 	retrievalReq := mindMapRetrievalRequest(config.Question, config.KbIDs, config.SearchID, config.SearchConfig)
-	ranks, err := config.ChunkSvc.RetrievalTest(retrievalReq, config.AuthUserID)
+	ranks, err := config.ChunkSvc.RetrievalTest(ctx, retrievalReq)
 	if err != nil {
 		return mindMapNode{}, err
 	}
@@ -61,20 +69,68 @@ func runMindMap(config mindMapRunConfig) (mindMapNode, error) {
 		return mindMapNode{ID: "root", Children: []mindMapNode{}}, nil
 	}
 	modelID, _ := config.SearchConfig["chat_id"].(string)
-	if modelID == "" && config.TenantSvc != nil {
-		defaultModel, err := config.TenantSvc.GetDefaultModelName(modelTenantID, entity.ModelTypeChat)
-		if err == nil {
-			modelID = defaultModel
-		}
+	messages := []modelModule.Message{{Role: "system", Content: mindMapPrompt(strings.Join(sections, "\n"))}, {Role: "user", Content: "Output:"}}
+
+	streamCtx, streamCancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer streamCancel()
+
+	// A stale search_config chat_id should not prevent mind-map generation;
+	// fall back to the tenant's configured default model.
+	modelCtx := permission.WithTenantID(streamCtx, modelTenantID)
+	chatModel, modelErr := config.LLM.NewChatModel(modelCtx, modelID)
+	if modelErr != nil {
+		chatModel, modelErr = config.LLM.NewDefaultChatModel(modelCtx)
 	}
-	response, err := config.LLM.Chat(modelTenantID, modelID, []modelModule.Message{{Role: "user", Content: mindMapPrompt(strings.Join(sections, "\n"))}, {Role: "user", Content: "Output:"}}, &modelModule.ChatConfig{})
+	if modelErr != nil {
+		return mindMapNode{}, modelErr
+	}
+	ch, streamErrs := streamChatModel(streamCtx, chatModel, messages)
+	fullText, err := collectMindMapStream(streamCtx, ch, streamErrs)
 	if err != nil {
 		return mindMapNode{}, err
 	}
-	if response == nil || response.Answer == nil {
+	if strings.TrimSpace(fullText) == "" {
 		return mindMapNode{ID: "root", Children: []mindMapNode{}}, nil
 	}
-	return parseMindMapMarkdown(*response.Answer), nil
+	return parseMindMapMarkdown(fullText), nil
+}
+
+func streamChatModel(ctx context.Context, chatModel *modelModule.ChatModel, messages []modelModule.Message) (<-chan string, <-chan error) {
+	chunks := make(chan string, 256)
+	errs := make(chan error, 1)
+	go func() {
+		defer close(chunks)
+		defer close(errs)
+		err := chatModel.ChatStreamlyWithSender(ctx, messages, &modelModule.ChatConfig{}, nil, func(delta *string, _ *string) error {
+			if delta == nil || *delta == "[DONE]" {
+				return nil
+			}
+			select {
+			case chunks <- *delta:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+		if err != nil && ctx.Err() == nil {
+			errs <- err
+		}
+	}()
+	return chunks, errs
+}
+
+func collectMindMapStream(ctx context.Context, chunks <-chan string, streamErrs <-chan error) (string, error) {
+	var sb strings.Builder
+	for chunk := range chunks {
+		sb.WriteString(chunk)
+	}
+	if err := <-streamErrs; err != nil {
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return sb.String(), nil
 }
 
 func searchConfigFromDetail(detail map[string]interface{}) map[string]interface{} {
@@ -91,6 +147,7 @@ func mindMapRetrievalRequest(question string, kbIDs common.StringSlice, searchID
 	page := 1
 	size := 12
 	topK := intFromConfig(searchConfig, "top_k", 1024)
+	rerankCandidatesCount := intFromConfig(searchConfig, "rerank_candidates_count", 100)
 	similarityThreshold := floatFromConfig(searchConfig, "similarity_threshold", 0.2)
 	vectorSimilarityWeight := floatFromConfig(searchConfig, "vector_similarity_weight", 0.3)
 	req := &service.RetrievalTestRequest{
@@ -99,6 +156,7 @@ func mindMapRetrievalRequest(question string, kbIDs common.StringSlice, searchID
 		Page:                   &page,
 		Size:                   &size,
 		TopK:                   &topK,
+		RerankCandidatesCount:  &rerankCandidatesCount,
 		SimilarityThreshold:    &similarityThreshold,
 		VectorSimilarityWeight: &vectorSimilarityWeight,
 		DocIDs:                 stringSliceFromConfig(searchConfig, "doc_ids"),
@@ -232,22 +290,20 @@ type mindMapNode struct {
 
 var mindMapHeadingRe = regexp.MustCompile(`^(#{1,6})\s+(.+)$`)
 var mindMapListRe = regexp.MustCompile(`^(\s*)(?:[-*+]|\d+\.)\s+(.+)$`)
+var mindMapThinkRe = regexp.MustCompile(`(?s)<think>.*?(?:</think>|$)`)
+var mindMapFenceRe = regexp.MustCompile("(?m)^```[^\n]*$")
 
 func parseMindMapMarkdown(text string) mindMapNode {
+	text = mindMapThinkRe.ReplaceAllString(text, "")
+	text = mindMapFenceRe.ReplaceAllString(text, "")
 	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
 	root := mindMapNode{ID: "root", Children: []mindMapNode{}}
 	stack := []*mindMapNode{&root}
-	inFence := false
 	listBaseLevel := 1
 	lastWasList := false
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "```") {
-			inFence = !inFence
-			lastWasList = false
-			continue
-		}
-		if inFence || trimmed == "" {
+		if trimmed == "" {
 			lastWasList = false
 			continue
 		}

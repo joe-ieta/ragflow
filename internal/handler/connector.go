@@ -17,34 +17,39 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
-	"strconv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 
 	"ragflow/internal/common"
 	"ragflow/internal/entity"
+	permissionresponse "ragflow/internal/permission/response"
 	"ragflow/internal/service"
+	syncerconnector "ragflow/internal/syncer/connector"
 )
 
 type connectorServiceIface interface {
-	ListConnectors(userID string) (*service.ListConnectorsResponse, error)
-	CreateConnector(userID string, req *service.CreateConnectorRequest) (*entity.Connector, error)
-	GetConnector(connectorID, userID string) (*entity.Connector, common.ErrorCode, error)
-	ListLog(connectorID, userID string, page, pageSize int) ([]*entity.ConnectorSyncLog, int64, common.ErrorCode, error)
-	DeleteConnector(connectorID, userID string) (bool, common.ErrorCode, error)
-	RebuildConnector(connectorID, userID, kbID string) (bool, common.ErrorCode, error)
-	TestConnector(connectorID, userID string) error
-	UpdateConnector(connectorID, userID string, req *service.UpdateConnectorRequest) (*entity.Connector, common.ErrorCode, error)
-	StartGoogleWebOAuth(userID, source string, req *service.StartGoogleWebOAuthRequest) (*service.StartGoogleWebOAuthResponse, common.ErrorCode, error)
-	GoogleWebOAuthCallback(source, stateID, oauthError, errorDescription, code string) string
-	PollGoogleWebOAuthResult(userID, source string, req *service.PollGoogleWebOAuthResultRequest) (*service.PollGoogleWebOAuthResultResponse, common.ErrorCode, error)
-	StartBoxWebOAuth(userID string, req *service.StartBoxWebOAuthRequest) (*service.StartBoxWebOAuthResponse, common.ErrorCode, error)
-	BoxWebOAuthCallback(flowID string, oauthError string, errorDescription string, code string) string
-	PollBoxWebOAuthResult(userID string, req *service.PollBoxWebOAuthResultRequest) (*service.PollBoxWebOAuthResultResponse, common.ErrorCode, error)
+	ListConnectors(ctx context.Context, tenantID string) (*service.ListConnectorsResponse, error)
+	CreateConnector(ctx context.Context, req *service.CreateConnectorRequest) (*entity.Connector, error)
+	GetConnector(ctx context.Context, connectorID string) (*entity.Connector, error)
+	ListLog(ctx context.Context, connectorID string, page, pageSize int) ([]*entity.ConnectorSyncLog, int64, common.ErrorCode, error)
+	ListLogs(ctx context.Context, datasetID string, page, pageSize int) ([]*entity.ConnectorSyncLog, int64, common.ErrorCode, error)
+	DeleteConnector(ctx context.Context, connectorID string) (bool, common.ErrorCode, error)
+	RebuildConnector(ctx context.Context, connectorID, kbID string) (bool, common.ErrorCode, error)
+	ResumeFailedSync(ctx context.Context, connectorID string, req *service.ResumeFailedSyncRequest) (bool, common.ErrorCode, error)
+	TestConnector(ctx context.Context, connectorID string, config entity.JSONMap) error
+	UpdateConnector(ctx context.Context, connectorID string, req *service.UpdateConnectorRequest) (*entity.Connector, common.ErrorCode, error)
+	StartGoogleWebOAuth(ctx context.Context, source string, req *service.StartGoogleWebOAuthRequest) (*service.StartGoogleWebOAuthResponse, common.ErrorCode, error)
+	GoogleWebOAuthCallback(ctx context.Context, source, stateID, oauthError, errorDescription, code string) string
+	PollGoogleWebOAuthResult(ctx context.Context, source string, req *service.PollGoogleWebOAuthResultRequest) (*service.PollGoogleWebOAuthResultResponse, common.ErrorCode, error)
+	StartBoxWebOAuth(ctx context.Context, req *service.StartBoxWebOAuthRequest) (*service.StartBoxWebOAuthResponse, common.ErrorCode, error)
+	BoxWebOAuthCallback(ctx context.Context, flowID string, oauthError string, errorDescription string, code string) string
+	PollBoxWebOAuthResult(ctx context.Context, req *service.PollBoxWebOAuthResultRequest) (*service.PollBoxWebOAuthResultResponse, common.ErrorCode, error)
 }
 
 // ConnectorHandler connector handler
@@ -61,37 +66,29 @@ func NewConnectorHandler(connectorService *service.ConnectorService, userService
 	}
 }
 
-// ListConnectors list connectors
+// ListConnectors lists connectors for an owned tenant or a requested tenant the caller belongs to.
 // @Summary List Connectors
 // @Description Get list of connectors for the current user (equivalent to Python's list_connector)
 // @Tags connector
 // @Accept json
 // @Produce json
+// @Param tenant_id query string false "tenant whose connectors are listed"
 // @Success 200 {object} service.ListConnectorsResponse
 // @Router /connector/list [get]
 func (h *ConnectorHandler) ListConnectors(c *gin.Context) {
-	user, errorCode, errorMessage := GetUser(c)
-	if errorCode != common.CodeSuccess {
-		jsonError(c, errorCode, errorMessage)
-		return
-	}
-	userID := user.ID
+	ctx := c.Request.Context()
 
 	// List connectors
-	result, err := h.connectorService.ListConnectors(userID)
+	result, err := h.connectorService.ListConnectors(ctx, c.Query("tenant_id"))
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"code":    500,
-			"message": err.Error(),
-		})
+		if connectorErrorResponse(c, err) {
+			return
+		}
+		common.Respond(c, http.StatusInternalServerError, 500, nil, err.Error())
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"code":    0,
-		"data":    result.Connectors,
-		"message": "success",
-	})
+	common.RespondSuccessList(c, result.Connectors, "success")
 }
 
 // connectorErrorResponse maps service sentinel errors to the response codes used
@@ -101,14 +98,19 @@ func connectorErrorResponse(c *gin.Context, err error) bool {
 	switch {
 	case err == nil:
 		return false
-	case errors.Is(err, service.ErrConnectorNoAuth):
-		c.JSON(http.StatusOK, gin.H{"code": common.CodeAuthenticationError, "data": false, "message": "No authorization."})
+	case permissionresponse.IsPermissionError(err):
+		code, permissionErr := permissionresponse.NormalizeHidden(err)
+		common.RespondError(c, code, permissionErr.Error())
+	case errors.Is(err, service.ErrConnectorIDRequired):
+		common.RespondError(c, common.CodeDataError, err.Error())
 	case errors.Is(err, service.ErrConnectorNotFound):
-		c.JSON(http.StatusOK, gin.H{"code": common.CodeDataError, "data": nil, "message": "Can't find this Connector!"})
+		common.RespondError(c, common.CodeDataError, "Can't find this Connector!")
 	case errors.Is(err, service.ErrConnectorTestUnsupported):
-		c.JSON(http.StatusOK, gin.H{"code": common.CodeArgumentError, "data": false, "message": err.Error()})
+		common.RespondError(c, common.CodeNotImplemented, err.Error())
+	case errors.Is(err, service.ErrConnectorSourceNotImplemented):
+		common.RespondError(c, common.CodeNotImplemented, err.Error())
 	default:
-		c.JSON(http.StatusInternalServerError, gin.H{"code": common.CodeServerError, "data": nil, "message": err.Error()})
+		common.Respond(c, http.StatusInternalServerError, common.CodeServerError, nil, err.Error())
 	}
 	return true
 }
@@ -122,50 +124,34 @@ func connectorErrorResponse(c *gin.Context, err error) bool {
 // @Success 200 {object} map[string]interface{}
 // @Router /api/v1/connectors/{connector_id} [get]
 func (h *ConnectorHandler) GetConnector(c *gin.Context) {
-	user, errorCode, errorMessage := GetUser(c)
-	if errorCode != common.CodeSuccess {
-		jsonError(c, errorCode, errorMessage)
+	ctx := c.Request.Context()
+
+	connector, err := h.connectorService.GetConnector(ctx, c.Param("connector_id"))
+	if connectorErrorResponse(c, err) {
 		return
 	}
 
-	connector, code, err := h.connectorService.GetConnector(c.Param("connector_id"), user.ID)
-	if err != nil {
-		jsonError(c, code, err.Error())
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"code":    common.CodeSuccess,
-		"data":    connector,
-		"message": "success",
-	})
+	common.RespondSuccess(c, connector, "success")
 }
 
 // UpdateConnector Update an accessible connector's polling configuration.
 func (h *ConnectorHandler) UpdateConnector(c *gin.Context) {
-	user, errorCode, errorMessage := GetUser(c)
-	if errorCode != common.CodeSuccess {
-		jsonError(c, errorCode, errorMessage)
-		return
-	}
 
 	req, err := decodeUpdateConnectorRequest(c)
 	if err != nil {
-		jsonError(c, common.CodeBadRequest, err.Error())
+		common.RespondError(c, common.CodeBadRequest, err.Error())
 		return
 	}
 
-	connector, code, err := h.connectorService.UpdateConnector(c.Param("connector_id"), user.ID, req)
+	ctx := c.Request.Context()
+
+	connector, code, err := h.connectorService.UpdateConnector(ctx, c.Param("connector_id"), req)
 	if err != nil {
-		jsonError(c, code, err.Error())
+		common.RespondError(c, code, err.Error())
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"code":    common.CodeSuccess,
-		"data":    connector,
-		"message": "success",
-	})
+	common.RespondSuccess(c, connector, "success")
 }
 
 func decodeUpdateConnectorRequest(c *gin.Context) (*service.UpdateConnectorRequest, error) {
@@ -188,7 +174,7 @@ func decodeUpdateConnectorRequest(c *gin.Context) (*service.UpdateConnectorReque
 	}
 
 	var req service.UpdateConnectorRequest
-	if err := json.Unmarshal(data, &req); err != nil {
+	if err = json.Unmarshal(data, &req); err != nil {
 		return nil, err
 	}
 
@@ -204,46 +190,59 @@ func decodeUpdateConnectorRequest(c *gin.Context) (*service.UpdateConnectorReque
 // @Success 200 {object} map[string]interface{}
 // @Router /api/v1/connectors/{connector_id}/logs [get]
 func (h *ConnectorHandler) ListLogs(c *gin.Context) {
-	user, errorCode, errorMessage := GetUser(c)
-	if errorCode != common.CodeSuccess {
-		jsonError(c, errorCode, errorMessage)
+
+	page, pageSize, err := common.ParsePagination(c.Request.URL.Query())
+	if err != nil {
+		common.RespondError(c, common.CodeArgumentError, err.Error())
 		return
 	}
 
-	page := 1
-	if rawPage := strings.TrimSpace(c.DefaultQuery("page", "1")); rawPage != "" {
-		parsedPage, err := strconv.Atoi(rawPage)
-		if err != nil {
-			jsonError(c, common.CodeArgumentError, "page must be an integer")
-			return
-		}
-		page = parsedPage
-	}
+	ctx := c.Request.Context()
 
-	pageSize := 15
-	if rawPageSize := strings.TrimSpace(c.DefaultQuery("page_size", "15")); rawPageSize != "" {
-		parsedPageSize, err := strconv.Atoi(rawPageSize)
-		if err != nil {
-			jsonError(c, common.CodeArgumentError, "page_size must be an integer")
-			return
-		}
-		pageSize = parsedPageSize
-	}
-
-	logs, total, code, err := h.connectorService.ListLog(c.Param("connector_id"), user.ID, page, pageSize)
+	logs, total, code, err := h.connectorService.ListLog(ctx, c.Param("connector_id"), page, pageSize)
 	if err != nil {
-		jsonError(c, code, err.Error())
+		common.RespondError(c, code, err.Error())
 		return
 	}
 	if logs == nil {
 		logs = []*entity.ConnectorSyncLog{}
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"code":    common.CodeSuccess,
-		"data":    gin.H{"total": total, "logs": logs},
-		"message": "success",
-	})
+	common.RespondSuccess(c, gin.H{"total": total, "logs": logs}, "success")
+}
+
+// ListSyncLogs handles GET /api/v1/connectors/sync-logs.
+// Lists sync logs for the current user; when dataset_id is provided, only
+// the logs of that dataset are returned.
+// @Summary list sync logs
+// @Description list sync logs for the current user, optionally filtered by dataset_id
+// @Tags connector
+// @Accept json
+// @Produce json
+// @Success 200 {object} map[string]interface{}
+// @Router /api/v1/connectors/sync-logs [get]
+func (h *ConnectorHandler) ListSyncLogs(c *gin.Context) {
+
+	page, pageSize, err := common.ParsePagination(c.Request.URL.Query())
+	if err != nil {
+		common.RespondError(c, common.CodeArgumentError, err.Error())
+		return
+	}
+
+	datasetID := strings.TrimSpace(c.Query("dataset_id"))
+
+	ctx := c.Request.Context()
+
+	logs, total, code, err := h.connectorService.ListLogs(ctx, datasetID, page, pageSize)
+	if err != nil {
+		common.RespondError(c, code, err.Error())
+		return
+	}
+	if logs == nil {
+		logs = []*entity.ConnectorSyncLog{}
+	}
+
+	common.RespondSuccess(c, gin.H{"total": total, "logs": logs}, "success")
 }
 
 // CreateConnector create connector
@@ -255,65 +254,47 @@ func (h *ConnectorHandler) ListLogs(c *gin.Context) {
 // @Success 200 {object} service.ListConnectorsResponse
 // @Router /connector/ [post]
 func (h *ConnectorHandler) CreateConnector(c *gin.Context) {
-	user, errorCode, errorMessage := GetUser(c)
-	if errorCode != common.CodeSuccess {
-		jsonError(c, errorCode, errorMessage)
-		return
-	}
 
 	var req service.CreateConnectorRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"code":    common.CodeBadRequest,
-			"data":    nil,
-			"message": "Invalid request body: " + err.Error(),
-		})
+		common.Respond(c, http.StatusBadRequest, common.CodeBadRequest, nil, "Invalid request body: "+err.Error())
 		return
 	}
 
 	if strings.TrimSpace(req.Name) == "" {
-		c.JSON(http.StatusOK, gin.H{
-			"code":    common.CodeDataError,
-			"data":    nil,
-			"message": "name is required",
-		})
+		common.RespondError(c, common.CodeDataError, "name is required")
 		return
 	}
 	if strings.TrimSpace(req.Source) == "" {
-		c.JSON(http.StatusOK, gin.H{
-			"code":    common.CodeDataError,
-			"data":    nil,
-			"message": "source is required",
-		})
+		common.RespondError(c, common.CodeDataError, "source is required")
 		return
 	}
 	if req.Config == nil {
-		c.JSON(http.StatusOK, gin.H{
-			"code":    common.CodeDataError,
-			"data":    nil,
-			"message": "config is required",
-		})
+		common.RespondError(c, common.CodeDataError, "config is required")
 		return
 	}
 
-	connector, err := h.connectorService.CreateConnector(user.ID, &req)
+	ctx := c.Request.Context()
+
+	connector, err := h.connectorService.CreateConnector(ctx, &req)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"code":    common.CodeServerError,
-			"data":    nil,
-			"message": err.Error(),
-		})
+		if errors.Is(err, service.ErrConnectorInvalidFreq) || errors.Is(err, service.ErrConnectorInvalidName) {
+			common.RespondError(c, common.CodeDataError, err.Error())
+			return
+		}
+		common.Respond(c, http.StatusInternalServerError, common.CodeServerError, nil, err.Error())
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"code":    common.CodeSuccess,
-		"data":    connector,
-		"message": "success",
-	})
+	common.RespondSuccess(c, connector, "success")
 }
 
-// TestConnector validates an accessible connector's stored credentials.
+type testConnectorRequest struct {
+	Source string         `json:"source"`
+	Config entity.JSONMap `json:"config"`
+}
+
+// TestConnector validates connector settings.
 // @Summary Test Connector
 // @Description Validate connector credentials / connection (equivalent to Python's test_connector)
 // @Tags connector
@@ -321,33 +302,62 @@ func (h *ConnectorHandler) CreateConnector(c *gin.Context) {
 // @Param connector_id path string true "connector ID"
 // @Router /api/v1/connectors/{connector_id}/test [post]
 func (h *ConnectorHandler) TestConnector(c *gin.Context) {
-	user, errorCode, errorMessage := GetUser(c)
-	if errorCode != common.CodeSuccess {
-		jsonError(c, errorCode, errorMessage)
-		return
-	}
+	// check user and connector
 
 	connectorID := c.Param("connector_id")
 	if connectorID == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"code": common.CodeBadRequest, "data": nil, "message": "connector_id is required"})
+		common.Respond(c, http.StatusBadRequest, common.CodeBadRequest, nil, "connector_id is required")
 		return
 	}
 
-	err := h.connectorService.TestConnector(connectorID, user.ID)
-	if errors.Is(err, service.ErrConnectorTestUnsupported) {
+	ctx := c.Request.Context()
+
+	// build request
+	var request entity.JSONMap
+	if c.Request.Body != nil && c.Request.ContentLength != 0 {
+		var body testConnectorRequest
+		if err := c.ShouldBindJSON(&body); err != nil && !errors.Is(err, io.EOF) {
+			common.Respond(c, http.StatusBadRequest, common.CodeBadRequest, nil, err.Error())
+			return
+		}
+		// get source and config from web
+		if body.Source != "" || body.Config != nil {
+			request = entity.JSONMap{
+				"source": body.Source,
+				"config": body.Config,
+			}
+		}
+	}
+
+	err := h.connectorService.TestConnector(ctx, connectorID, request)
+	if permissionresponse.IsPermissionError(err) {
 		connectorErrorResponse(c, err)
 		return
 	}
-	if err != nil && !errors.Is(err, service.ErrConnectorNoAuth) && !errors.Is(err, service.ErrConnectorNotFound) {
-		// Validation failure (e.g. missing credentials): mirror Python's DATA_ERROR with data=false.
-		c.JSON(http.StatusOK, gin.H{"code": common.CodeDataError, "data": false, "message": err.Error()})
+	if errors.Is(err, service.ErrConnectorTestUnsupported) || errors.Is(err, service.ErrConnectorSourceNotImplemented) {
+		connectorErrorResponse(c, err)
+		return
+	}
+	if err != nil && !errors.Is(err, service.ErrConnectorNotFound) {
+		// Schema/credential validation failures map to DATA_ERROR;
+		// anything unexpected falls back to SERVER_ERROR.
+		var (
+			valErr  *syncerconnector.ConnectorValidationError
+			credErr *syncerconnector.ConnectorMissingCredentialError
+			rateErr *syncerconnector.RateLimitTriedTooManyTimesError
+		)
+		if errors.As(err, &valErr) || errors.As(err, &credErr) || errors.As(err, &rateErr) {
+			common.RespondError(c, common.CodeDataError, err.Error())
+			return
+		}
+		common.RespondError(c, common.CodeServerError, err.Error())
 		return
 	}
 	if connectorErrorResponse(c, err) {
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{"code": common.CodeSuccess, "data": true, "message": "success"})
+	common.RespondSuccess(c, nil, "success")
 }
 
 // DeleteConnector delete connector
@@ -356,23 +366,16 @@ func (h *ConnectorHandler) TestConnector(c *gin.Context) {
 // @Accept json
 // @Produce json
 func (h *ConnectorHandler) DeleteConnector(c *gin.Context) {
-	user, errorCode, errorMessage := GetUser(c)
-	if errorCode != common.CodeSuccess {
-		jsonError(c, errorCode, errorMessage)
-		return
-	}
 
-	ok, code, err := h.connectorService.DeleteConnector(c.Param("connector_id"), user.ID)
+	ctx := c.Request.Context()
+
+	_, code, err := h.connectorService.DeleteConnector(ctx, c.Param("connector_id"))
 	if err != nil {
-		jsonError(c, code, err.Error())
+		common.RespondError(c, code, err.Error())
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"code":    common.CodeSuccess,
-		"data":    ok,
-		"message": "success",
-	})
+	common.RespondSuccess(c, nil, "success")
 }
 
 // RebuildConnector rebuild connector
@@ -384,105 +387,92 @@ func (h *ConnectorHandler) DeleteConnector(c *gin.Context) {
 // @Success 200 {object} map[string]interface{}
 // @Router /connector/:connector_id/rebuild [post]
 func (h *ConnectorHandler) RebuildConnector(c *gin.Context) {
-	user, errorCode, errorMessage := GetUser(c)
-	if errorCode != common.CodeSuccess {
-		jsonError(c, errorCode, errorMessage)
-		return
-	}
 
 	// Parse request body to get kb_id
 	var req struct {
 		KbID string `json:"kb_id" binding:"required"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"code":    common.CodeDataError,
-			"data":    nil,
-			"message": "required argument is missing: kb_id",
-		})
+		common.RespondError(c, common.CodeDataError, "required argument is missing: kb_id")
 		return
 	}
 
 	if strings.TrimSpace(req.KbID) == "" {
-		c.JSON(http.StatusOK, gin.H{
-			"code":    common.CodeDataError,
-			"data":    nil,
-			"message": "kb_id cannot be empty",
-		})
+		common.RespondError(c, common.CodeDataError, "kb_id cannot be empty")
 		return
 	}
 
-	ok, code, err := h.connectorService.RebuildConnector(c.Param("connector_id"), user.ID, req.KbID)
+	ctx := c.Request.Context()
+	_, code, err := h.connectorService.RebuildConnector(ctx, c.Param("connector_id"), req.KbID)
 	if err != nil {
-		jsonError(c, code, err.Error())
+		common.RespondError(c, code, err.Error())
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"code":    common.CodeSuccess,
-		"data":    ok,
-		"message": "success",
-	})
+	common.RespondSuccess(c, nil, "success")
+}
+
+// ResumeFailedSync resumes a failed connector sync task from checkpoint. (when network outage)
+// @Summary Resume Failed Connector Sync
+// @Description Resume a failed connector sync task from its saved checkpoint
+// @Tags connector
+// @Accept json
+// @Produce json
+// @Success 200 {object} map[string]interface{}
+// @Router /connector/:connector_id/resume-failed-sync [post]
+func (h *ConnectorHandler) ResumeFailedSync(c *gin.Context) {
+
+	var req service.ResumeFailedSyncRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		common.RespondError(c, common.CodeDataError, "required argument is missing: kb_id or task_id")
+		return
+	}
+
+	ctx := c.Request.Context()
+	_, code, err := h.connectorService.ResumeFailedSync(ctx, c.Param("connector_id"), &req)
+	if err != nil {
+		common.RespondError(c, code, err.Error())
+		return
+	}
+	common.RespondSuccess(c, nil, "success")
 }
 
 func (h *ConnectorHandler) StartGoogleWebOAuth(c *gin.Context) {
-	user, errorCode, errorMessage := GetUser(c)
-	if errorCode != common.CodeSuccess {
-		jsonError(c, errorCode, errorMessage)
-		return
-	}
 
 	var req service.StartGoogleWebOAuthRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"code":    common.CodeBadRequest,
-			"data":    nil,
-			"message": err.Error(),
-		})
+		common.RespondError(c, common.CodeBadRequest, err.Error())
 		return
 	}
 
-	data, code, err := h.connectorService.StartGoogleWebOAuth(user.ID, c.DefaultQuery("type", "google-drive"), &req)
+	ctx := c.Request.Context()
+
+	data, code, err := h.connectorService.StartGoogleWebOAuth(ctx, c.DefaultQuery("type", "google-drive"), &req)
 	if err != nil {
-		jsonError(c, code, err.Error())
+		common.RespondError(c, code, err.Error())
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"code":    common.CodeSuccess,
-		"data":    data,
-		"message": "success",
-	})
+	common.RespondSuccess(c, data, "success")
 }
 
 func (h *ConnectorHandler) PollGoogleWebOAuthResult(c *gin.Context) {
-	user, errorCode, errorMessage := GetUser(c)
-	if errorCode != common.CodeSuccess {
-		jsonError(c, errorCode, errorMessage)
-		return
-	}
 
 	var req service.PollGoogleWebOAuthResultRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"code":    common.CodeBadRequest,
-			"data":    nil,
-			"message": err.Error(),
-		})
+		common.Respond(c, http.StatusBadRequest, common.CodeBadRequest, nil, err.Error())
 		return
 	}
 
-	data, code, err := h.connectorService.PollGoogleWebOAuthResult(user.ID, c.Query("type"), &req)
+	ctx := c.Request.Context()
+
+	data, code, err := h.connectorService.PollGoogleWebOAuthResult(ctx, c.Query("type"), &req)
 	if err != nil {
-		jsonError(c, code, err.Error())
+		common.RespondError(c, code, err.Error())
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"code":    common.CodeSuccess,
-		"data":    data,
-		"message": "success",
-	})
+	common.RespondSuccess(c, data, "success")
 }
 
 func (h *ConnectorHandler) GoogleWebOAuthCallback(c *gin.Context) {
@@ -498,7 +488,9 @@ func (h *ConnectorHandler) GmailWebOAuthCallback(c *gin.Context) {
 }
 
 func (h *ConnectorHandler) googleWebOAuthCallback(c *gin.Context, source string) {
-	html := h.connectorService.GoogleWebOAuthCallback(
+	ctx := c.Request.Context()
+
+	html := h.connectorService.GoogleWebOAuthCallback(ctx,
 		source,
 		c.Query("state"),
 		c.Query("error"),
@@ -509,22 +501,19 @@ func (h *ConnectorHandler) googleWebOAuthCallback(c *gin.Context, source string)
 }
 
 func (h *ConnectorHandler) StartBoxWebOAuth(c *gin.Context) {
-	user, errorCode, errorMessage := GetUser(c)
-	if errorCode != common.CodeSuccess {
-		jsonError(c, errorCode, errorMessage)
-		return
-	}
 	var req service.StartBoxWebOAuthRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		jsonError(c, common.CodeBadRequest, err.Error())
+		common.RespondError(c, common.CodeBadRequest, err.Error())
 		return
 	}
-	resp, code, err := h.connectorService.StartBoxWebOAuth(user.ID, &req)
+	ctx := c.Request.Context()
+
+	resp, code, err := h.connectorService.StartBoxWebOAuth(ctx, &req)
 	if err != nil {
-		jsonError(c, code, err.Error())
+		common.RespondError(c, code, err.Error())
 		return
 	}
-	jsonResponse(c, code, resp, "success")
+	common.RespondSuccess(c, resp, "success")
 }
 
 func (h *ConnectorHandler) BoxWebOAuthCallback(c *gin.Context) {
@@ -533,26 +522,25 @@ func (h *ConnectorHandler) BoxWebOAuthCallback(c *gin.Context) {
 	errorDescription := c.Query("error_description")
 	code := c.Query("code")
 
-	html := h.connectorService.BoxWebOAuthCallback(flowID, oauthError, errorDescription, code)
+	ctx := c.Request.Context()
+
+	html := h.connectorService.BoxWebOAuthCallback(ctx, flowID, oauthError, errorDescription, code)
 
 	c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(html))
 }
 
 func (h *ConnectorHandler) PollBoxWebOAuthResult(c *gin.Context) {
-	user, errorCode, errorMessage := GetUser(c)
-	if errorCode != common.CodeSuccess {
-		jsonError(c, errorCode, errorMessage)
-		return
-	}
 	var req service.PollBoxWebOAuthResultRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		jsonError(c, common.CodeBadRequest, err.Error())
+		common.RespondError(c, common.CodeBadRequest, err.Error())
 		return
 	}
-	resp, code, err := h.connectorService.PollBoxWebOAuthResult(user.ID, &req)
+	ctx := c.Request.Context()
+
+	resp, code, err := h.connectorService.PollBoxWebOAuthResult(ctx, &req)
 	if err != nil {
-		jsonError(c, code, err.Error())
+		common.RespondError(c, code, err.Error())
 		return
 	}
-	jsonResponse(c, code, resp, "success")
+	common.RespondSuccess(c, resp, "success")
 }

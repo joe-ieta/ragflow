@@ -1,15 +1,5 @@
 export enum LogTabs {
   FILE_LOGS = 'fileLogs',
   DATASET_LOGS = 'datasetLogs',
+  DATASOURCE_LOGS = 'datasourceLogs',
 }
-
-export enum ProcessingType {
-  knowledgeGraph = 'Graph',
-  raptor = 'RAPTOR',
-}
-
-export const ProcessingTypeMap = {
-  [ProcessingType.knowledgeGraph]: 'Knowledge Graph',
-  [ProcessingType.raptor]: 'RAPTOR',
-  GraphRAG: 'Knowledge Graph',
-};

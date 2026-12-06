@@ -81,7 +81,7 @@ const (
 	LoopStreamEveryIteration LoopStreamMode = "every_iteration"
 )
 
-// defaultMaxIterations caps the loop when the caller does not
+// defaultMaxIterations is a safety guard used only when the caller does not
 // configure an explicit limit. The cap is intentionally generous to
 // accommodate real workflows (deep research, iterative refinement) but
 // is finite so a bug in the quit condition cannot spin forever.
@@ -114,9 +114,9 @@ type LoopCondition[T any] func(ctx context.Context, iteration int, prev, next T)
 
 // Sentinel errors. Tests use errors.Is to assert these.
 var (
-	// ErrLoopMaxIterationsExceeded is returned when the configured
-	// (or default) iteration cap is reached without shouldQuit
-	// returning true. The cap exists purely as a safety net.
+	// ErrLoopMaxIterationsExceeded is returned when the default safety
+	// cap is reached without shouldQuit returning true. Explicit loop
+	// limits are normal termination, matching the canvas Python runtime.
 	ErrLoopMaxIterationsExceeded = errors.New("workflowx: loop max iterations exceeded")
 
 	// ErrLoopSubGraphInterrupted is wrapped around an interrupt error
@@ -142,22 +142,28 @@ type LoopOption func(*loopOptions)
 
 type loopOptions struct {
 	maxIterations       int
+	maxIterationsSet    bool
 	compileOpts         []compose.GraphCompileOption
 	runOpts             []compose.Option
 	streamMode          LoopStreamMode
 	checkpointBuilder   func(nodeKey string, iteration int) string
 	enableSubCheckpoint bool
+	onStart             func(context.Context, any)
+	onFinish            func(context.Context, error)
+	snapshotState       func(context.Context) ([]byte, error)
+	restoreState        func(context.Context, []byte) error
 }
 
-// WithLoopMaxIterations caps the loop at n iterations. The cap is
-// checked AFTER each completed iteration. A value of 0 keeps the
-// default cap in effect. A value of 1 is legal and yields the
-// do-while contract: the sub-workflow executes at least once and the
-// loop exits immediately (subject to shouldQuit).
+// WithLoopMaxIterations caps the loop at n iterations. The cap is checked
+// AFTER each completed iteration. A value of 0 keeps the default safety cap in
+// effect. A positive value is normal loop termination, not an error; this
+// matches the canvas Python runtime's maximum_loop_count semantics. A value of
+// 1 is legal and yields the single-iteration do-while case.
 func WithLoopMaxIterations(n int) LoopOption {
 	return func(o *loopOptions) {
-		if n >= 0 {
+		if n > 0 {
 			o.maxIterations = n
+			o.maxIterationsSet = true
 		}
 	}
 }
@@ -168,6 +174,26 @@ func WithLoopMaxIterations(n int) LoopOption {
 func WithLoopCompileOptions(opts ...compose.GraphCompileOption) LoopOption {
 	return func(o *loopOptions) {
 		o.compileOpts = append(o.compileOpts, opts...)
+	}
+}
+
+// WithLoopLifecycleHooks installs callbacks around the outer loop node's
+// execution. Canvas uses this to emit node lifecycle events for the Loop macro
+// without relying on eino state post-processing, which is unsafe for streamed
+// multi-iteration output.
+func WithLoopLifecycleHooks(onStart func(context.Context, any), onFinish func(context.Context, error)) LoopOption {
+	return func(o *loopOptions) {
+		o.onStart = onStart
+		o.onFinish = onFinish
+	}
+}
+
+// WithLoopStatePersistence preserves caller-owned state across an interrupted
+// loop execution.
+func WithLoopStatePersistence(snapshot func(context.Context) ([]byte, error), restore func(context.Context, []byte) error) LoopOption {
+	return func(o *loopOptions) {
+		o.snapshotState = snapshot
+		o.restoreState = restore
 	}
 }
 
@@ -266,6 +292,7 @@ type loopInterruptState struct {
 	SubCheckpointID string            `json:"sub_checkpoint_id"`
 	SubCheckpoints  map[string][]byte `json:"sub_checkpoints,omitempty"`
 	ReplayChunks    [][]byte          `json:"replay_chunks,omitempty"`
+	RuntimeState    []byte            `json:"runtime_state,omitempty"`
 }
 
 // AddLoopNode appends a loop node to the outer workflow `wf`. The
@@ -286,14 +313,7 @@ type loopInterruptState struct {
 // failures are returned as an error and the outer workflow is not
 // modified, so the caller does not need to roll back any state on
 // failure.
-func AddLoopNode[T any](
-	ctx context.Context,
-	wf *compose.Workflow[T, T],
-	key string,
-	sub *compose.Workflow[T, T],
-	shouldQuit LoopCondition[T],
-	opts ...LoopOption,
-) (*compose.WorkflowNode, error) {
+func AddLoopNode[T any](ctx context.Context, wf *compose.Workflow[T, T], key string, sub *compose.Workflow[T, T], shouldQuit LoopCondition[T], opts ...LoopOption) (*compose.WorkflowNode, error) {
 	if wf == nil {
 		return nil, errors.New("workflowx: outer workflow is nil")
 	}
@@ -323,10 +343,27 @@ func AddLoopNode[T any](
 	// struct{} options at run time.
 	lambda, err := compose.AnyLambda[T, T, struct{}](
 		func(ctx context.Context, input T, _ ...struct{}) (T, error) {
-			return runLoopInvoke(ctx, key, compiled, input, shouldQuit, options)
+			if options.onStart != nil {
+				options.onStart(ctx, input)
+			}
+			out, err := runLoopInvoke(ctx, key, compiled, input, shouldQuit, options)
+			if options.onFinish != nil {
+				options.onFinish(ctx, err)
+			}
+			return out, err
 		},
 		func(ctx context.Context, input T, _ ...struct{}) (*schema.StreamReader[T], error) {
-			return runLoopStream(ctx, key, compiled, input, shouldQuit, options)
+			if options.onStart != nil {
+				options.onStart(ctx, input)
+			}
+			reader, err := runLoopStream(ctx, key, compiled, input, shouldQuit, options)
+			if err != nil {
+				if options.onFinish != nil {
+					options.onFinish(ctx, err)
+				}
+				return nil, err
+			}
+			return wrapLoopStreamFinish(ctx, reader, options.onFinish), nil
 		},
 		nil,
 		nil,
@@ -348,6 +385,7 @@ type loopSnapshot struct {
 	subCheckID     string
 	subCheckpoints map[string][]byte
 	replayChunks   [][]byte
+	runtimeState   []byte
 }
 
 // loadLoopSnapshot reads the loop state from the context if the
@@ -363,7 +401,7 @@ func loadLoopSnapshot[T any](ctx context.Context, defaultMode LoopStreamMode) (l
 	}
 	var st loopInterruptState
 	if err := json.Unmarshal(payload, &st); err != nil {
-		return loopSnapshot{}, fmt.Errorf("%w: decode state: %v", ErrLoopResumeStateInvalid, err)
+		return loopSnapshot{}, fmt.Errorf("%w: decode state: %w", ErrLoopResumeStateInvalid, err)
 	}
 	if st.Iteration < 1 {
 		return loopSnapshot{}, fmt.Errorf("%w: bad iteration %d", ErrLoopResumeStateInvalid, st.Iteration)
@@ -382,6 +420,7 @@ func loadLoopSnapshot[T any](ctx context.Context, defaultMode LoopStreamMode) (l
 		subCheckID:     st.SubCheckpointID,
 		subCheckpoints: cloneCheckpointMap(st.SubCheckpoints),
 		replayChunks:   cloneByteSlices(st.ReplayChunks),
+		runtimeState:   append([]byte(nil), st.RuntimeState...),
 	}, nil
 }
 
@@ -394,24 +433,42 @@ func encodeState(s loopSnapshot) ([]byte, error) {
 		SubCheckpointID: s.subCheckID,
 		SubCheckpoints:  cloneCheckpointMap(s.subCheckpoints),
 		ReplayChunks:    cloneByteSlices(s.replayChunks),
+		RuntimeState:    append([]byte(nil), s.runtimeState...),
 	})
+}
+
+func encodeInterruptState(ctx context.Context, options *loopOptions, snap loopSnapshot) ([]byte, error) {
+	if options.snapshotState != nil {
+		state, err := options.snapshotState(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("workflowx: snapshot loop state: %w", err)
+		}
+		snap.runtimeState = state
+	}
+	return encodeState(snap)
+}
+
+func restoreInterruptState(ctx context.Context, options *loopOptions, snap loopSnapshot) error {
+	if len(snap.runtimeState) == 0 || options.restoreState == nil {
+		return nil
+	}
+	if err := options.restoreState(ctx, snap.runtimeState); err != nil {
+		return fmt.Errorf("%w: restore runtime state: %w", ErrLoopResumeStateInvalid, err)
+	}
+	return nil
 }
 
 // runLoopInvoke executes the loop on the invoke path. It is the
 // body of the loop lambda's Invoke handler. See the package doc and
 // plan §"Invoke path" for the documented state machine.
-func runLoopInvoke[T any](
-	ctx context.Context,
-	nodeKey string,
-	sub compose.Runnable[T, T],
-	input T,
-	shouldQuit LoopCondition[T],
-	options *loopOptions,
-) (T, error) {
+func runLoopInvoke[T any](ctx context.Context, nodeKey string, sub compose.Runnable[T, T], input T, shouldQuit LoopCondition[T], options *loopOptions) (T, error) {
 	var zero T
 
 	snap, err := loadLoopSnapshot[T](ctx, options.streamMode)
 	if err != nil {
+		return zero, err
+	}
+	if err := restoreInterruptState(ctx, options, snap); err != nil {
 		return zero, err
 	}
 
@@ -422,7 +479,7 @@ func runLoopInvoke[T any](
 		current = input
 	} else {
 		if err := json.Unmarshal(snap.current, &current); err != nil {
-			return zero, fmt.Errorf("%w: decode current input: %v", ErrLoopResumeStateInvalid, err)
+			return zero, fmt.Errorf("%w: decode current input: %w", ErrLoopResumeStateInvalid, err)
 		}
 	}
 
@@ -457,7 +514,7 @@ func runLoopInvoke[T any](
 				// resume via the standard eino
 				// ResumeWithData / BatchResumeWithData
 				// primitives.
-				state, mErr := encodeState(loopSnapshot{
+				state, mErr := encodeInterruptState(ctx, options, loopSnapshot{
 					startIteration: iteration,
 					current:        currentJSON,
 					streamMode:     snap.streamMode,
@@ -480,17 +537,22 @@ func runLoopInvoke[T any](
 		// shouldQuit fails the loop.
 		quit, qErr := shouldQuit(ctx, iteration, current, next)
 		if qErr != nil {
-			return zero, fmt.Errorf("%w: iteration %d: %v", ErrLoopQuitConditionFailed, iteration, qErr)
+			return zero, fmt.Errorf("%w: iteration %d: %w", ErrLoopQuitConditionFailed, iteration, qErr)
 		}
 		if quit {
 			bridgeState.delete(subCheckID)
 			return next, nil
 		}
 
-		// Cap enforcement. The check uses iteration, not a
-		// pre-decrement, so WithLoopMaxIterations(1) is the
-		// single-iteration do-while case.
+		// Cap enforcement. The check uses iteration, not a pre-decrement,
+		// so WithLoopMaxIterations(1) is the single-iteration do-while
+		// case. Explicit caps are normal termination; the default cap is
+		// the runaway-loop safety net and remains an error.
 		if iteration >= options.maxIterations {
+			bridgeState.delete(subCheckID)
+			if options.maxIterationsSet {
+				return next, nil
+			}
 			return zero, fmt.Errorf("%w: %d", ErrLoopMaxIterationsExceeded, options.maxIterations)
 		}
 
@@ -541,13 +603,16 @@ func runLoopStream[T any](
 	if err != nil {
 		return nil, err
 	}
+	if err := restoreInterruptState(ctx, options, snap); err != nil {
+		return nil, err
+	}
 
 	var current T
 	if snap.startIteration == 1 && snap.current == nil {
 		current = input
 	} else {
 		if err := json.Unmarshal(snap.current, &current); err != nil {
-			return nil, fmt.Errorf("%w: decode current input: %v", ErrLoopResumeStateInvalid, err)
+			return nil, fmt.Errorf("%w: decode current input: %w", ErrLoopResumeStateInvalid, err)
 		}
 	}
 
@@ -561,10 +626,7 @@ func runLoopStream[T any](
 	// size the slice: maxIterations is always set (default or
 	// user-supplied), so a bound of maxIterations - snap.startIteration + 1
 	// is safe and tight.
-	remaining := options.maxIterations - snap.startIteration + 1
-	if remaining < 1 {
-		remaining = 1
-	}
+	remaining := max(options.maxIterations-snap.startIteration+1, 1)
 
 	streamMode := snap.streamMode
 	streamReaders := make([]*schema.StreamReader[T], 0, remaining)
@@ -577,7 +639,7 @@ func runLoopStream[T any](
 		// chunk cursor for "resume from the first un-emitted chunk".
 		replayed, derr := decodeReplayChunks[T](replayHistory)
 		if derr != nil {
-			return nil, fmt.Errorf("%w: decode replay chunks: %v", ErrLoopResumeStateInvalid, derr)
+			return nil, fmt.Errorf("%w: decode replay chunks: %w", ErrLoopResumeStateInvalid, derr)
 		}
 		streamReaders = append(streamReaders, schema.StreamReaderFromArray(replayed))
 		prefilledReplay = true
@@ -606,7 +668,7 @@ func runLoopStream[T any](
 			reader, serr := sub.Stream(subCtx, current, withSubCheckpoint(options.runOpts, subCheckID, options.enableSubCheckpoint)...)
 			if serr != nil {
 				if isInterruptError(serr) {
-					state, mErr := encodeState(loopSnapshot{
+					state, mErr := encodeInterruptState(ctx, options, loopSnapshot{
 						startIteration: iteration,
 						current:        currentJSON,
 						streamMode:     streamMode,
@@ -633,7 +695,7 @@ func runLoopStream[T any](
 			collected, cerr := readAllStream(reader)
 			if cerr != nil {
 				if isInterruptError(cerr) {
-					state, mErr := encodeState(loopSnapshot{
+					state, mErr := encodeInterruptState(ctx, options, loopSnapshot{
 						startIteration: iteration,
 						current:        currentJSON,
 						streamMode:     streamMode,
@@ -684,7 +746,7 @@ func runLoopStream[T any](
 
 			quit, qErr := shouldQuit(ctx, iteration, current, next)
 			if qErr != nil {
-				pipeErrCh <- fmt.Errorf("%w: iteration %d: %v", ErrLoopQuitConditionFailed, iteration, qErr)
+				pipeErrCh <- fmt.Errorf("%w: iteration %d: %w", ErrLoopQuitConditionFailed, iteration, qErr)
 				return
 			}
 			if quit {
@@ -692,6 +754,10 @@ func runLoopStream[T any](
 				return
 			}
 			if iteration >= options.maxIterations {
+				bridgeState.delete(subCheckID)
+				if options.maxIterationsSet {
+					return
+				}
 				pipeErrCh <- fmt.Errorf("%w: %d", ErrLoopMaxIterationsExceeded, options.maxIterations)
 				return
 			}
@@ -736,6 +802,37 @@ func runLoopStream[T any](
 	}()
 
 	return outReader, nil
+}
+
+func wrapLoopStreamFinish[T any](ctx context.Context, reader *schema.StreamReader[T], onFinish func(context.Context, error)) *schema.StreamReader[T] {
+	if onFinish == nil || reader == nil {
+		return reader
+	}
+	outReader, outWriter := schema.Pipe[T](16)
+	go func() {
+		var zero T
+		var finishErr error
+		defer func() {
+			reader.Close()
+			outWriter.Close()
+			onFinish(ctx, finishErr)
+		}()
+		for {
+			v, err := reader.Recv()
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					return
+				}
+				finishErr = err
+				outWriter.Send(zero, err)
+				return
+			}
+			if outWriter.Send(v, nil) {
+				return
+			}
+		}
+	}()
+	return outReader
 }
 
 // sendIterations writes the supplied iteration readers to w. For

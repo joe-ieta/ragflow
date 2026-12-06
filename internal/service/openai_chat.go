@@ -21,12 +21,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"ragflow/internal/entity"
 	"regexp"
 	"strings"
 	"time"
 
 	"ragflow/internal/common"
+	"ragflow/internal/entity"
+	"ragflow/internal/permission"
+	permissionresponse "ragflow/internal/permission/response"
 	"ragflow/internal/tokenizer"
 
 	"github.com/gin-gonic/gin"
@@ -78,7 +80,7 @@ type OpenAICompletionResponse struct {
 	PromptTokens     int
 	CompletionTokens int
 	TotalTokens      int
-	Created          int64
+	Created          *int64
 }
 
 // OpenAIStreamEventKind discriminates stream events.
@@ -108,26 +110,27 @@ type OpenAIStreamEvent struct {
 // keeping handler-level concerns (message filtering, generation config merge,
 // reference metadata enrichment) on the service itself.
 type OpenAIChatService struct {
-	chatSvc      *ChatService
-	tenantLLMSvc *TenantLLMService
-	pipeline     *ChatPipelineService
+	chatSvc  *ChatService
+	pipeline *ChatPipelineService
 }
 
 func NewOpenAIChatService() *OpenAIChatService {
 	return &OpenAIChatService{
-		chatSvc:      NewChatService(),
-		tenantLLMSvc: NewTenantLLMService(),
-		pipeline:     NewChatPipelineService(),
+		chatSvc:  NewChatService(),
+		pipeline: NewChatPipelineService(),
 	}
 }
 
 // OpenAIChatRequest mirrors the OpenAI Chat Completions request body.
 // `stop` and `user` are omitted intentionally — JSON unmarshal silently drops them.
 type OpenAIChatRequest struct {
+	Question  string                   `json:"question,omitempty"`
+	Query     string                   `json:"query,omitempty"`
 	Model     string                   `json:"model"`
 	Messages  []map[string]interface{} `json:"messages"`
 	Stream    *bool                    `json:"stream,omitempty"`
 	ExtraBody interface{}              `json:"extra_body,omitempty"`
+	Reasoning interface{}              `json:"reasoning,omitempty"`
 
 	Temperature      *float64 `json:"temperature,omitempty"`
 	TopP             *float64 `json:"top_p,omitempty"`
@@ -136,11 +139,22 @@ type OpenAIChatRequest struct {
 	MaxTokens        *int     `json:"max_tokens,omitempty"`
 }
 
-func (s *OpenAIChatService) OpenAIChatCompletions(c *gin.Context, userID, chatID string, bodyBytes []byte) {
+func (s *OpenAIChatService) OpenAIChatCompletions(c *gin.Context, chatID string, bodyBytes []byte) {
 	var req OpenAIChatRequest
 	if err := json.Unmarshal(bodyBytes, &req); err != nil {
 		s.writeArgError(c, err.Error())
 		return
+	}
+	question, err := ResolveCompletionQuestion(req.Question, req.Query, req.Messages)
+	if err != nil {
+		s.writeDataError(c, err.Error())
+		return
+	}
+	if req.Question != "" || req.Query != "" {
+		req.Messages = []map[string]interface{}{{"role": "user", "content": question}}
+	}
+	if len(req.Messages) > 0 {
+		req.Messages = req.Messages[len(req.Messages)-1:]
 	}
 	common.Info("OpenAIChatCompletions started", zap.String("chat_id", chatID))
 
@@ -151,6 +165,10 @@ func (s *OpenAIChatService) OpenAIChatCompletions(c *gin.Context, userID, chatID
 	}
 	if len(normalizedMessages) == 0 {
 		s.writeDataError(c, "You have to provide messages.")
+		return
+	}
+	if req.MaxTokens != nil && *req.MaxTokens <= 0 {
+		s.writeArgError(c, "`max_tokens` must be greater than 0.")
 		return
 	}
 
@@ -167,8 +185,8 @@ func (s *OpenAIChatService) OpenAIChatCompletions(c *gin.Context, userID, chatID
 		}
 	}
 
-	var needReference = false
-	var includeRefMetadata = false
+	needReference := false
+	includeRefMetadata := false
 	var metadataFields []string
 	var metadataCondition map[string]interface{}
 	if eb, ok := req.ExtraBody.(map[string]interface{}); ok {
@@ -217,12 +235,24 @@ func (s *OpenAIChatService) OpenAIChatCompletions(c *gin.Context, userID, chatID
 		}
 	}
 
-	dialogResp, err := s.chatSvc.GetChat(userID, chatID)
+	ctx, cancel := context.WithCancel(c.Request.Context())
+	defer cancel()
+	dialogResp, err := s.chatSvc.GetChat(ctx, chatID)
 	if err != nil {
+		if permissionresponse.IsPermissionError(err) {
+			code, permissionErr := permissionresponse.NormalizeHidden(err)
+			common.RespondError(c, code, permissionErr.Error())
+			return
+		}
 		s.writeDataError(c, err.Error())
 		return
 	}
 	dialog := dialogResp.Chat
+	if err := validateChatDatasetAccess(ctx, dialog.KBIDs); err != nil {
+		code, permissionErr := permissionresponse.NormalizeHidden(err)
+		common.RespondError(c, code, permissionErr.Error())
+		return
+	}
 	resolvedModel := req.Model
 	if req.Model == "model" {
 		resolvedModel = dialog.LLMID
@@ -231,13 +261,8 @@ func (s *OpenAIChatService) OpenAIChatCompletions(c *gin.Context, userID, chatID
 		}
 	}
 	if req.Model != "model" {
-		if _, _, _, _, mErr := s.pipeline.ModelProviderSvc.GetChatModelConfig(dialog.TenantID, resolvedModel); mErr != nil {
+		if _, mErr := s.pipeline.ModelFactory.ResolveInfo(permission.WithTenantID(ctx, dialog.TenantID), entity.ModelTypeChat, resolvedModel); mErr != nil {
 			s.writeArgError(c, fmt.Sprintf("`llm_id` %s doesn't exist", req.Model))
-			return
-		}
-		apiKey, apiErr := s.tenantLLMSvc.GetAPIKeyFromInstance(dialog.TenantID, req.Model)
-		if apiErr != nil || apiKey == "" {
-			s.writeDataError(c, fmt.Sprintf("Cannot use specified model %s.", req.Model))
 			return
 		}
 		dialog.LLMID = resolvedModel
@@ -263,12 +288,11 @@ func (s *OpenAIChatService) OpenAIChatCompletions(c *gin.Context, userID, chatID
 
 	completionID := fmt.Sprintf("chatcmpl-%s", openaiReq.ChatID)
 
-	ctx := c.Request.Context()
-	lfClient := LangfuseClientFromTenant(ctx, dialog.TenantID, userID, openaiReq.ChatID, openaiReq.Model)
+	lfClient := LangfuseClientFromTenant(ctx, dialog.TenantID, openaiReq.ChatID, openaiReq.Model)
 	if lfClient != nil {
 		ctx = context.WithValue(ctx, langfuseCtxKey, lfClient)
 		defer func() {
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			shutdownCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 			defer cancel()
 			_ = lfClient.Shutdown(shutdownCtx)
 		}()
@@ -286,7 +310,7 @@ func (s *OpenAIChatService) OpenAIChatCompletions(c *gin.Context, userID, chatID
 				kbIDs = append(kbIDs, id)
 			}
 		}
-		metas, mdErr := s.pipeline.MetadataSvc.GetFlattedMetaByKBs(kbIDs)
+		metas, mdErr := s.pipeline.MetadataSvc.GetFlattedMetaByKBs(ctx, kbIDs)
 		if mdErr != nil {
 			s.writeDataError(c, fmt.Errorf("metadata_condition: load metadata: %w", mdErr).Error())
 			return
@@ -310,15 +334,7 @@ func (s *OpenAIChatService) OpenAIChatCompletions(c *gin.Context, userID, chatID
 		}
 	}
 
-	chatKwargs := map[string]interface{}{
-		"toolcall_session": nil, // no tool calls on OpenAI-compat path
-		"tools":            nil,
-		"quote":            needReference,
-	}
-	if docIDsStr != "" {
-		chatKwargs["doc_ids"] = docIDsStr
-	}
-
+	chatKwargs := openAIChatKwargs(&req, needReference, docIDsStr)
 	asyncResults, asyncErr := s.pipeline.AsyncChat(ctx, dialog, filteredMessages, openaiReq.Stream, chatKwargs)
 	if asyncErr != nil {
 		s.writeDataError(c, asyncErr.Error())
@@ -329,10 +345,23 @@ func (s *OpenAIChatService) OpenAIChatCompletions(c *gin.Context, userID, chatID
 		events := make(chan OpenAIStreamEvent, 16)
 		go func() {
 			defer close(events)
+
+			sendEvent := func(ev OpenAIStreamEvent) bool {
+				if ctx.Err() != nil {
+					return false
+				}
+				select {
+				case events <- ev:
+					return true
+				case <-ctx.Done():
+					return false
+				}
+			}
+
 			defer func() {
 				if r := recover(); r != nil {
 					common.Warn("OpenAI streaming goroutine panic", zap.Any("recover", r))
-					events <- OpenAIStreamEvent{Kind: OpenAIEventError, Error: fmt.Sprintf("internal error: %v", r)}
+					_ = sendEvent(OpenAIStreamEvent{Kind: OpenAIEventError, Error: fmt.Sprintf("internal error: %v", r)})
 				}
 			}()
 
@@ -345,47 +374,58 @@ func (s *OpenAIChatService) OpenAIChatCompletions(c *gin.Context, userID, chatID
 			)
 
 			for result := range asyncResults {
+				if ctx.Err() != nil {
+					return
+				}
 				lastResult = result
 
-				if result.StartToThink || result.EndToThink {
-					// Think markers only toggle routing state; no SSE event
-					// emitted. Matches Python's _stream_chat_completion_sse
-					// which ignores start_to_think/end_to_think flags and
-					// never emits "<think>" or "</think>" as content.
-					continue
-				}
+				// Think markers only toggle routing state — Python never emits
+				// "<think>"/"</think>" as content — but the result carrying a
+				// marker can also carry the first delta of the text it delimits
+				// (the first content delta after a think block IS the EndToThink
+				// result). The event must therefore fall through to the emission
+				// below instead of being dropped: dropping it loses that text,
+				// which is what left an answer opening mid-sentence.
 
 				if result.Final {
 					finalContent := strings.TrimSpace(result.Answer)
+					if result.AnswerIsAuthoritative {
+						finalContent = strings.TrimSpace(ExtractVisibleAnswer(result.Answer))
+					}
 					fullContent = finalContent
+					finalReference = []FormattedChunk{}
 					if ref, ok := result.Reference["chunks"]; ok {
 						if chunks, ok := ref.([]map[string]interface{}); ok {
 							finalReference = formatChunks(chunks)
 						}
 					}
-					s.enrichChunksWithDocumentMetadata(finalReference, dialog.TenantID, openaiReq.IncludeRefMetadata, openaiReq.MetadataFields)
-					completionTok = tokenizer.NumTokensFromString(result.Answer)
-					events <- OpenAIStreamEvent{
+					s.enrichChunksWithDocumentMetadata(ctx, finalReference, dialog.TenantID, openaiReq.IncludeRefMetadata, openaiReq.MetadataFields)
+					completionTok = tokenizer.NumTokensFromString(finalContent)
+					_ = sendEvent(OpenAIStreamEvent{
 						Kind:             OpenAIEventFinal,
 						FinalAnswer:      finalContent,
 						FinalReference:   finalReference,
 						PromptTokens:     promptTokens,
 						CompletionTokens: completionTok,
 						TotalTokens:      promptTokens + completionTok,
-					}
+					})
 					return
 				}
 
 				if result.Reasoning != "" {
 					completionTok += tokenizer.NumTokensFromString(result.Reasoning)
-					events <- OpenAIStreamEvent{Kind: OpenAIEventReasoning, Delta: result.Reasoning}
+					if !sendEvent(OpenAIStreamEvent{Kind: OpenAIEventReasoning, Delta: result.Reasoning}) {
+						return
+					}
 				}
 
 				if result.Answer != "" {
 					delta := result.Answer
 					fullContent += delta
 					completionTok += tokenizer.NumTokensFromString(delta)
-					events <- OpenAIStreamEvent{Kind: OpenAIEventContent, Delta: delta}
+					if !sendEvent(OpenAIStreamEvent{Kind: OpenAIEventContent, Delta: delta}) {
+						return
+					}
 					if deltaCount < 3 {
 						common.Debug("OpenAI first content delta",
 							zap.Int("delta_index", deltaCount),
@@ -396,24 +436,30 @@ func (s *OpenAIChatService) OpenAIChatCompletions(c *gin.Context, userID, chatID
 				}
 			}
 
+			if ctx.Err() != nil {
+				return
+			}
+
 			if finalReference == nil && openaiReq.NeedReference {
+				finalReference = []FormattedChunk{}
 				if ref, ok := lastResult.Reference["chunks"]; ok {
 					if chunks, ok := ref.([]map[string]interface{}); ok {
 						finalReference = formatChunks(chunks)
 					}
 				}
 			}
-			s.enrichChunksWithDocumentMetadata(finalReference, dialog.TenantID, openaiReq.IncludeRefMetadata, openaiReq.MetadataFields)
-			events <- OpenAIStreamEvent{
+			s.enrichChunksWithDocumentMetadata(ctx, finalReference, dialog.TenantID, openaiReq.IncludeRefMetadata, openaiReq.MetadataFields)
+			_ = sendEvent(OpenAIStreamEvent{
 				Kind:             OpenAIEventFinal,
 				FinalAnswer:      strings.TrimSpace(fullContent),
 				FinalReference:   finalReference,
 				PromptTokens:     promptTokens,
 				CompletionTokens: completionTok,
 				TotalTokens:      promptTokens + completionTok,
-			}
+			})
 		}()
 		if err := streamChatCompletionSSE(c, events, completionID, resolvedModel, openaiReq.NeedReference); err != nil {
+			cancel()
 			s.writeDataError(c, err.Error())
 		}
 	} else {
@@ -432,9 +478,11 @@ func (s *OpenAIChatService) OpenAIChatCompletions(c *gin.Context, userID, chatID
 		}
 
 		content := strings.TrimSpace(finalResult.Answer)
+		if finalResult.AnswerIsAuthoritative {
+			content = strings.TrimSpace(ExtractVisibleAnswer(finalResult.Answer))
+		}
 		completionTokens := tokenizer.NumTokensFromString(content)
 		resp := &OpenAICompletionResponse{
-			Created:          time.Now().Unix(),
 			Model:            openaiReq.Model,
 			Content:          content,
 			PromptTokens:     promptTokens,
@@ -442,12 +490,13 @@ func (s *OpenAIChatService) OpenAIChatCompletions(c *gin.Context, userID, chatID
 			TotalTokens:      promptTokens + completionTokens,
 		}
 		if openaiReq.NeedReference {
+			resp.Reference = []FormattedChunk{}
 			if ref, ok := finalResult.Reference["chunks"]; ok {
 				if chunks, ok := ref.([]map[string]interface{}); ok {
 					resp.Reference = formatChunks(chunks)
 				}
 			}
-			s.enrichChunksWithDocumentMetadata(resp.Reference, dialog.TenantID, openaiReq.IncludeRefMetadata, openaiReq.MetadataFields)
+			s.enrichChunksWithDocumentMetadata(ctx, resp.Reference, dialog.TenantID, openaiReq.IncludeRefMetadata, openaiReq.MetadataFields)
 		}
 
 		contextUsed := 0
@@ -473,7 +522,7 @@ func (s *OpenAIChatService) OpenAIChatCompletions(c *gin.Context, userID, chatID
 		c.JSON(http.StatusOK, gin.H{
 			"id":      completionID,
 			"object":  "chat.completion",
-			"created": resp.Created,
+			"created": getCreatedOrDefault(resp.Created),
 			"model":   resp.Model,
 			"usage": gin.H{
 				"prompt_tokens":     resp.PromptTokens,
@@ -522,7 +571,7 @@ func (s *OpenAIChatService) filterMessages(messages []map[string]interface{}) []
 
 // cleanCitationMarkers strips "##N$$" markers from the answer.
 func cleanCitationMarkers(s string) string {
-	var citationMarkerRegex = regexp.MustCompile(`##\d+\$\$`)
+	citationMarkerRegex := regexp.MustCompile(`##\d+\$\$`)
 	return citationMarkerRegex.ReplaceAllString(s, "")
 }
 
@@ -538,6 +587,27 @@ func isContentDelta(answer *string) bool {
 		return false
 	}
 	return true
+}
+
+// openAIChatKwargs builds the pipeline kwargs for one OpenAI-compat request.
+//
+// `reasoning` rides in the kwargs only. It never joins the generation config,
+// which MergeGenerationConfig folds into the dialog's saved llm_setting, so the
+// selection lasts one turn. Leaving the key out when the request omits it keeps
+// AsyncChat falling back to the dialog's prompt_config level.
+func openAIChatKwargs(req *OpenAIChatRequest, needReference bool, docIDsStr string) map[string]interface{} {
+	kwargs := map[string]interface{}{
+		"toolcall_session": nil, // no tool calls on OpenAI-compat path
+		"tools":            nil,
+		"quote":            needReference,
+	}
+	if docIDsStr != "" {
+		kwargs["doc_ids"] = docIDsStr
+	}
+	if req.Reasoning != nil {
+		kwargs["reasoning"] = req.Reasoning
+	}
+	return kwargs
 }
 
 // extractGenerationConfig mirrors Python's extract_generation_config.
@@ -561,8 +631,9 @@ func extractGenerationConfig(req *OpenAIChatRequest) map[string]interface{} {
 	return cfg
 }
 
-// normalizeMessageContent coerces content to string (drops non-text parts).
-func normalizeMessageContent(content interface{}) (string, error) {
+// NormalizeOpenAIMessageContent coerces OpenAI message content to text and
+// drops unsupported non-text parts.
+func NormalizeOpenAIMessageContent(content interface{}) (string, error) {
 	if content == nil {
 		return "", nil
 	}
@@ -595,7 +666,7 @@ func normalizeOpenAIMessages(messages []map[string]interface{}) ([]map[string]in
 		for k, v := range m {
 			normalized[k] = v
 		}
-		c, err := normalizeMessageContent(m["content"])
+		c, err := NormalizeOpenAIMessageContent(m["content"])
 		if err != nil {
 			return nil, err
 		}
@@ -644,7 +715,7 @@ func formatChunks(chunks []map[string]interface{}) []FormattedChunk {
 	for _, chunk := range chunks {
 		out = append(out, FormattedChunk{
 			ID:               strVal(getValue(chunk, "chunk_id", "id")),
-			Content:          strVal(getValue(chunk, "content_with_weight", "content")),
+			Content:          strVal(getValue(chunk, "content", "content_with_weight")),
 			DocumentID:       strVal(getValue(chunk, "doc_id", "document_id")),
 			DocumentName:     strVal(getValue(chunk, "docnm_kwd", "document_name")),
 			DatasetID:        strVal(getValue(chunk, "kb_id", "dataset_id")),
@@ -667,7 +738,7 @@ func formatChunks(chunks []map[string]interface{}) []FormattedChunk {
 // api/utils/reference_metadata_utils.py.
 // When fields is a non-nil empty slice (explicitly provided as []), enrichment
 // is skipped — matching Python's behavior for {"fields": []}.
-func (s *OpenAIChatService) enrichChunksWithDocumentMetadata(chunks []FormattedChunk, tenantID string, include bool, fields []string) {
+func (s *OpenAIChatService) enrichChunksWithDocumentMetadata(ctx context.Context, chunks []FormattedChunk, tenantID string, include bool, fields []string) {
 	if !include || len(chunks) == 0 || s == nil || s.pipeline.MetadataSvc == nil {
 		return
 	}
@@ -682,7 +753,7 @@ func (s *OpenAIChatService) enrichChunksWithDocumentMetadata(chunks []FormattedC
 			"document_metadata": ch.DocumentMetadata,
 		}
 	}
-	s.pipeline.MetadataSvc.EnrichChunksWithDocMetadata(maps, tenantID, fields)
+	s.pipeline.MetadataSvc.EnrichChunksWithDocMetadata(ctx, maps, tenantID, fields)
 	for i, m := range maps {
 		if md, ok := m["document_metadata"]; ok {
 			chunks[i].DocumentMetadata = md
@@ -708,12 +779,22 @@ func streamChatCompletionSSE(
 		return fmt.Errorf("streaming unsupported")
 	}
 
-	writeSSE := func(payload gin.H) {
-		body, _ := json.Marshal(payload)
-		_, _ = c.Writer.Write([]byte("data:"))
-		_, _ = c.Writer.Write(body)
-		_, _ = c.Writer.Write([]byte("\n\n"))
+	writeSSE := func(payload gin.H) error {
+		body, err := json.Marshal(payload)
+		if err != nil {
+			return err
+		}
+		if _, err := c.Writer.Write([]byte("data:")); err != nil {
+			return err
+		}
+		if _, err := c.Writer.Write(body); err != nil {
+			return err
+		}
+		if _, err := c.Writer.Write([]byte("\n\n")); err != nil {
+			return err
+		}
 		flusher.Flush()
+		return nil
 	}
 
 	for ev := range events {
@@ -739,7 +820,9 @@ func streamChatCompletionSSE(
 					"logprobs":      nil,
 				}},
 			}
-			writeSSE(chunk)
+			if err := writeSSE(chunk); err != nil {
+				return err
+			}
 
 		case OpenAIEventReasoning:
 			chunk := gin.H{
@@ -762,7 +845,9 @@ func streamChatCompletionSSE(
 					"logprobs":      nil,
 				}},
 			}
-			writeSSE(chunk)
+			if err := writeSSE(chunk); err != nil {
+				return err
+			}
 
 		case OpenAIEventError:
 			chunk := gin.H{
@@ -785,7 +870,9 @@ func streamChatCompletionSSE(
 					"logprobs":      nil,
 				}},
 			}
-			writeSSE(chunk)
+			if err := writeSSE(chunk); err != nil {
+				return err
+			}
 
 		case OpenAIEventFinal:
 			delta := gin.H{
@@ -817,30 +904,33 @@ func streamChatCompletionSSE(
 					"logprobs":      nil,
 				}},
 			}
-			writeSSE(chunk)
+			if err := writeSSE(chunk); err != nil {
+				return err
+			}
 		}
 	}
 
 	// Always terminate with data: [DONE]\n\n.
-	_, _ = c.Writer.Write([]byte("data: [DONE]\n\n"))
+	if _, err := c.Writer.Write([]byte("data: [DONE]\n\n")); err != nil {
+		return err
+	}
 	flusher.Flush()
 	return nil
 }
 
 // writeArgError writes a 101 JSON error envelope (malformed request).
 func (s *OpenAIChatService) writeArgError(c *gin.Context, msg string) {
-	c.JSON(http.StatusOK, gin.H{
-		"code":    common.CodeArgumentError,
-		"data":    nil,
-		"message": msg,
-	})
+	common.RespondError(c, common.CodeArgumentError, msg)
 }
 
 // writeDataError writes a 102 JSON error envelope (service failure).
 func (s *OpenAIChatService) writeDataError(c *gin.Context, msg string) {
-	c.JSON(http.StatusOK, gin.H{
-		"code":    common.CodeDataError,
-		"data":    nil,
-		"message": msg,
-	})
+	common.RespondError(c, common.CodeDataError, msg)
+}
+
+func getCreatedOrDefault(created *int64) int64 {
+	if created != nil {
+		return *created
+	}
+	return time.Now().Unix()
 }

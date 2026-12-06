@@ -14,7 +14,7 @@ pwsh -NoProfile -File tools/agentic-rag/build-release.ps1 -Version 0.1.0 -Plan
 准备基线 Dockerfile 所需资源，建议依照 [仓库构建说明](../develop/build_docker_image.mdx)。资源下载及完整构建需要缓存、磁盘和依赖源可用。
 
 ```powershell
-uv run python ragflow_deps/download_deps.py
+uv run deps/download_deps.py
 pwsh -NoProfile -File tools/agentic-rag/build-release.ps1 -Version 0.1.0
 ```
 
@@ -22,8 +22,8 @@ pwsh -NoProfile -File tools/agentic-rag/build-release.ps1 -Version 0.1.0
 
 ## 验收与交付
 
-1. 以清单为准核对两份 tar 的校验和、平台、镜像标签和提交号。只交付应用镜像。共享 MySQL、MinIO、Valkey、Elasticsearch 仍由 `ieta-znz-deploy` 提供。
-2. 在隔离的目标部署配置中接入版本和平台对应的镜像。在实际部署前解析应用 Compose，确认外部网络、服务别名和数据隔离。通过 `ieta-znz-deploy` 的 `start-app-base -App ragflow` 入口准备基础服务，检查其状态。若启动流程复用本地镜像，先校验标签对应的架构。
+1. 以清单为准核对两份 tar 的校验和、平台、镜像标签和提交号。只交付应用镜像。按默认 Compose 核对 MySQL、MinIO、Elasticsearch、NATS、Kvrocks 和 ClickHouse 的接入配置。共享基础服务仍由 `ieta-znz-deploy` 维护。
+2. 在隔离的目标部署配置中接入版本和平台对应的镜像。部署前解析应用 Compose，确认外部网络、服务别名和数据隔离。使用共享部署前，先核对其 `ragflow` 应用清单是否提供 v1 所需服务，再通过 `start-app-base -App ragflow` 准备基础服务。处理已有 0.26.x 数据前按 [官方迁移指南](../administrator/upgrade_and_migration/upgrade_from_v0_to_v1.md)备份并完成中间升级。若启动流程复用本地镜像，先校验标签对应的架构。
 3. 分别在两种平台完成解包、应用启动、API 和 Web 就绪检查、基础文档解析与检索，再按当前功能覆盖执行 Agentic RAG 样例。记录验证环境、版本、日志和结果。关闭应用后检查共享服务状态。发布前记录配置、数据库迁移兼容性及回退步骤。
 4. 随应用镜像交付已验证的应用 Compose、环境变量示例、应用启停与状态检查入口以及版本说明。打包目录仅收录目标部署所需文件。现有共享基础环境以及历史发布目录由各自工程维护。
 5. 验收后在同一提交上创建 `agentic-rag-v<版本>` 注解标签，将校验清单、候选物与发布说明交付至项目约定位置。发布流程保留上一可用版本的应用包和配置，回退时按迁移兼容性恢复。

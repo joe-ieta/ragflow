@@ -2,7 +2,7 @@
 
 **建议采用「业务系统保有事实与流程、领域服务提供决策上下文、RAGFlow 提供文档证据」的架构。** 以付款申请明细和合同付款里程碑为业务入口。Agent 可以拆解任务、选择工具、按缺口补查并解释结果。能否提交审批由版本化规则和权威事实共同判定，审批与支付由现有流程和财务系统执行。
 
-首期范围为一个项目的一类设备、一个「验收后付款」里程碑和一条既有审批流程。以下对象编号、条款和条件为设计示例，实际规则由合同、质量与财务负责人确认。能力基线为本地 RAGFlow `main` 提交 `3facaf2f1`，仓库版本线为 0.26.3。
+首期范围为一个项目的一类设备、一个「验收后付款」里程碑和一条既有审批流程。以下对象编号、条款和条件为设计示例，实际规则由合同、质量与财务负责人确认。本文的能力核查来自 fork 的历史提交 `3facaf2f1`（0.26.3 版本线）。实现以 [当前开发基线](02-development.md) 的 Go API 为准，并在试点重新核查检索与授权约束。
 
 # 一 总体架构与责任边界
 
@@ -94,7 +94,7 @@ flowchart TD
 | 图谱探索 | 可配置实体类型，抽取关系，可选实体归并和社区报告 | 正式对象 ID、关系基数、有效期、来源与权限。业务关系来自权威数据和人工确认，文档抽取作为线索 |
 | 规则与审批 | Agent 通过 HTTP 或 MCP 读取决策结果和待办 | 复用 ERP、QMS、BPM、档案和现有规则服务；补建适配、规则版本、证据清单与审计。实际审批、异常授权和支付由现有系统承接 |
 
-**两个接入约束直接来自当前代码。** `POST /api/v1/retrieval` 在收到非空 `document_ids` 时走文档 ID 路径，`metadata_condition` 不会再替业务侧计算交集。启用 `use_kg` 时追加的知识图谱结果按知识库查询，该调用未传入文档 ID 白名单。因此审批链应由服务端先求交集，传入非空白名单，关闭 `use_kg` 并复核返回文档。页码或坐标是否可用取决于解析方式和原始文档，需在试点中验证。代码位置见附录 A。
+**历史基线的一项接入约束。** 0.26.3 的 `POST /api/v1/retrieval` 在收到非空 `document_ids` 时走文档 ID 路径，`metadata_condition` 不会再替业务侧计算交集。该版本的 `use_kg` 按知识库追加图谱结果，调用未传入文档 ID 白名单。审批链仍需由服务端先求权限和业务范围的交集，再复核返回文档。试点应在 v1.0.0 上验证空白名单、图谱范围、引用页码与坐标。历史代码位置见附录 A。
 
 # 七 落地路线与验收
 
@@ -116,7 +116,7 @@ flowchart TD
 | Agent 工具与分支 | `agent/component/agent_with_tools.py`，`agent/tools/retrieval.py`，`docs/guides/agent/agent_component_reference/` 中的 Agent、HTTP、Switch 与 Iteration 组件说明 |
 | 文档图谱 | `docs/guides/dataset/advanced/construct_knowledge_graph.md`，`rag/graphrag/search.py`。同 checkout 文档说明删除文档后需重新生成图谱，应在图谱试点中单独验证删除、作废和权限收回 |
 
-本表对应本地代码和同 checkout 文档的能力核查。目标部署中的解析效果、所选文档引擎、模型配置和调用兼容性进入试点验收。上游当前站点的 1.0.0 与 DEV 文档可供演进参考，接口细节以本地基线及目标部署为准。 [RAGFlow 上游文档](https://ragflow.io/docs) · [RAGFlow 上游 MCP](https://ragflow.io/docs/mcp_overview)
+本表记录 0.26.3 的核查位置。目标部署中的解析效果、所选文档引擎、模型配置和调用兼容性进入试点验收。接口细节以 v1.0.0 源码和目标部署为准。 [RAGFlow 上游文档](https://ragflow.io/docs) · [RAGFlow 上游 MCP](https://ragflow.io/docs/mcp_overview)
 
 # 附录 B 外部技术调研摘要
 

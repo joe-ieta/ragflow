@@ -33,12 +33,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"strconv"
+	"ragflow/internal/common"
+	"ragflow/internal/dao"
 	"strings"
-	"time"
 
 	"ragflow/internal/agent/runtime"
+
+	"go.uber.org/zap"
 )
 
 // nodeBodyFn is the plain function shape compose.InvokableLambda accepts.
@@ -74,7 +75,63 @@ type nodeBodyFn = func(ctx context.Context, in map[string]any) (map[string]any, 
 // Outputs bucket. UserFillUpNodeBody tags its output itself so the
 // interrupt-driven branch still attributes the resume payload to the
 // right cpn.
-func buildNodeBody(cpnID, name string, params map[string]any) (nodeBodyFn, error) {
+// ctxKeyOverrideParams carries the run-level override map into
+// BuildWorkflow so a component's params can be merged with it
+// at compile time. The map is keyed by cpnID; each component only sees the
+// entry for its own id (an arbitrary string-keyed map). It mirrors the ctx
+// plumbing used for the per-run component factory
+// (componentFactoryFromContext): the override is threaded through
+// canvas.Compile → BuildWorkflow → buildNodeBody without the canvas
+// package ever importing the ingestion layer.
+const ctxKeyOverrideParams = "canvas_override_params"
+
+// withOverrideParams attaches a run-level override map to ctx. It is
+// a no-op when m is nil so callers can pass a possibly-nil run parameter
+// straight through.
+func withOverrideParams(ctx context.Context, m map[string]any) context.Context {
+	if m == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, ctxKeyOverrideParams, m)
+}
+
+func overrideParamsFromContext(ctx context.Context) map[string]any {
+	m, _ := ctx.Value(ctxKeyOverrideParams).(map[string]any)
+	return m
+}
+
+// applyOverrideParams returns a clone of params with the per-component
+// override (already resolved for this cpnID by the caller) merged into
+// params. The override wins on top-level key collisions. The original
+// params map is never mutated — the merge result is a fresh map —
+// because the params come from the shared *Canvas and a per-run override
+// must not leak into the next Run on the same Pipeline.
+func applyOverrideParams(params, cpnOverride map[string]any) map[string]any {
+	if len(cpnOverride) == 0 {
+		return params
+	}
+	out := make(map[string]any, len(params)+len(cpnOverride))
+	for k, v := range params {
+		out[k] = v
+	}
+	for k, v := range cpnOverride {
+		out[k] = v
+	}
+	return out
+}
+
+func buildNodeBody(ctx context.Context, cpnID, name, displayName string, params map[string]any) (nodeBodyFn, error) {
+	return buildNodeBodyWithOptions(ctx, cpnID, name, displayName, params, runtime.ComponentExecutionOptions{})
+}
+
+func buildNodeBodyWithOptions(ctx context.Context, cpnID, name, displayName string, params map[string]any, opts runtime.ComponentExecutionOptions) (nodeBodyFn, error) {
+	if overrides := overrideParamsFromContext(ctx); len(overrides) > 0 {
+		// overrides is keyed by cpnID; a component only sees its own
+		// entry. Components absent from the map are left untouched.
+		if cpnOverride, ok := overrides[cpnID].(map[string]any); ok && len(cpnOverride) > 0 {
+			params = applyOverrideParams(params, cpnOverride)
+		}
+	}
 	if isLegacyNoOp(name) {
 		return legacyNoOpBody(cpnID), nil
 	}
@@ -87,41 +144,103 @@ func buildNodeBody(cpnID, name string, params map[string]any) (nodeBodyFn, error
 	// (compose.Interrupt) and resumes from the orchestrator's
 	// compose.ResumeWithData call.
 	if strings.EqualFold(name, "UserFillUp") {
+		if err := runtime.ValidateUserFillUpOptions(params, false); err != nil {
+			return nil, runtime.NewUserFacingError(err.Error())
+		}
 		return UserFillUpNodeBody(cpnID, params), nil
 	}
-	if factory := runtime.DefaultFactory(); factory != nil {
+	if factory := resolveComponentFactory(ctx); factory != nil {
 		comp, err := factory(name, params)
 		if err != nil {
-			return nil, fmt.Errorf("canvas: component %q (%s): factory: %w", cpnID, name, err)
+			return nil, fmt.Errorf("agent: component %q (%s): factory: %w", cpnID, name, err)
 		}
 		if comp == nil {
-			return nil, fmt.Errorf("canvas: component %q (%s): factory returned nil component", cpnID, name)
+			return nil, fmt.Errorf("agent: component %q (%s): factory returned nil component", cpnID, name)
 		}
-		// Pass the class name through to the body so the per-class
-		// timeout resolver (resolveTimeout) can pick the right
-		// timeout without the runtime.Component interface needing
-		// to expose Name(). The factory returns the class name as
-		// the DSL's `component_name` field, which is also what
-		// ComponentBase.Name() would have returned.
-		return realComponentBody(cpnID, name, comp), nil
+		// Pass the class name through to the body for structured logging
+		// without the runtime.Component interface needing to expose Name().
+		// The factory returns the class name as the DSL's `component_name`
+		// field, which is also what ComponentBase.Name() would have returned.
+		body := realComponentBodyWithOptions(cpnID, name, displayName, comp, opts)
+		return withExceptionHandler(cpnID, params, body), nil
 	}
 	// Fallback: no factory registered. This path is only exercised by
 	// canvas-only unit tests; production wiring always installs a
 	// factory via component.init().
 	if !isKnownPrimitive(name) {
-		return nil, fmt.Errorf("canvas: component %q has unknown component_name %q (typo? not in isKnownPrimitive, not in legacyNoOpNames)", cpnID, name)
+		return nil, fmt.Errorf("agent: component %q has unknown component_name %q (typo? not in isKnownPrimitive, not in legacyNoOpNames)", cpnID, name)
 	}
 	return placeholderBody(cpnID), nil
+}
+
+func exceptionTargets(params map[string]any) []string {
+	switch targets := params["exception_goto"].(type) {
+	case []string:
+		return targets
+	case []any:
+		return decodeStringSlice(targets)
+	}
+	return nil
+}
+
+func withExceptionHandler(cpnID string, params map[string]any, body nodeBodyFn) nodeBodyFn {
+	return func(ctx context.Context, in map[string]any) (map[string]any, error) {
+		out, invokeErr := body(ctx, in)
+		err := invokeErr
+		if err == nil {
+			if message, _ := out["_ERROR"].(string); message != "" {
+				err = errors.New(message)
+			}
+		}
+		if err == nil || IsInterruptError(err) || errors.Is(err, context.Canceled) || ctx.Err() != nil {
+			return out, err
+		}
+		switch params["exception_method"] {
+		case "goto":
+			if targets := exceptionTargets(params); len(targets) > 0 {
+				if out == nil {
+					out = make(map[string]any)
+				}
+				out["_ERROR"] = err.Error()
+				out["_next"] = targets
+				out["__cpn_id__"] = cpnID
+				return out, nil
+			}
+		case "comment":
+			if value, _ := params["exception_default_value"].(string); value != "" {
+				runtime.EmitCanvasMessage(ctx, value)
+				if out == nil {
+					out = make(map[string]any)
+				}
+				out["content"] = value
+				out["_ERROR"] = err.Error()
+				out["__cpn_id__"] = cpnID
+				return out, nil
+			}
+		}
+		return out, err
+	}
 }
 
 // legacyNoOpBody returns the body installed for DSL v1 sentinel
 // components (legacyNoOpNames). It echoes the input and tags
 // __legacy_noop__ so downstream debuggers can tell the node fired but
 // did nothing.
+
+func resolveComponentFactory(ctx context.Context) runtime.ComponentFactory {
+	if factory := componentFactoryFromContext(ctx); factory != nil {
+		return factory
+	}
+	return runtime.DefaultFactory()
+}
+
 func legacyNoOpBody(cpnID string) nodeBodyFn {
 	return func(_ context.Context, in map[string]any) (map[string]any, error) {
 		out := make(map[string]any, len(in)+2)
 		for k, v := range in {
+			if k == "state" {
+				continue
+			}
 			out[k] = v
 		}
 		out["__cpn_id__"] = cpnID
@@ -130,56 +249,98 @@ func legacyNoOpBody(cpnID string) nodeBodyFn {
 	}
 }
 
-// componentTimeout returns the per-component Invoke timeout.
-//
-// Reads the COMPONENT_EXEC_TIMEOUT env var (seconds); defaults to 600s
-// (10 min) to match the Python @timeout decorator's default in
-// agent/component/base.py. Invalid / non-positive values fall back to
-// the default — invalid input must never widen the timeout silently.
-func componentTimeout() time.Duration {
-	const def = 600 * time.Second
-	if v := os.Getenv("COMPONENT_EXEC_TIMEOUT"); v != "" {
-		if secs, err := strconv.Atoi(v); err == nil && secs > 0 {
-			return time.Duration(secs) * time.Second
-		}
-	}
-	return def
-}
-
 // realComponentBody returns a body that delegates to the supplied
 // runtime.Component. The component is constructed once at build time
 // (in buildNodeBody) and re-invoked per iteration.
 //
-// Each invocation is wrapped in a context.WithTimeout derived from
-// resolveTimeout(comp.Name()) — the per-class resolver in timeout.go
-// (4-level: per-class env → per-class defaults table → uniform env
-// → 600s fallback). The lookup is per-invocation (not per-body) so
-// operators can tune COMPONENT_EXEC_TIMEOUT[_<CLASS>] at runtime
-// without rebuilding graphs.
+// This is the SINGLE chokepoint through which every component Invoke
+// passes — both the agent canvas and the ingestion pipeline
+// (internal/ingestion/pipeline compiles a canvas and runs its workflow)
+// reach components here. Cross-cutting concerns therefore belong here,
+// not inside each component's Invoke:
 //
-// Timeout errors are surfaced as `timeout after Xs: <wrapped>`;
-// parent-context cancellation as `cancelled: <wrapped>`; all other
-// errors wrap the component's own error with the cpn_id for diagnostics.
+//   - execution context: derived from the parent with cancellation only — no
+//     framework-level wall-clock deadline is imposed on any component, so a
+//     long knowledge-compilation step (many LLM calls) is not cut short by a
+//     fixed ceiling. A cancelled task still interrupts via the parent cancel;
+//     per-call model deadlines stay at the model driver.
+//   - progress: runtime.TrackProgress, with the callback pulled from
+//     ctx (nil ⇒ no observer). This makes progress a framework-level
+//     concern — components no longer wrap themselves.
+//   - elapsed-time accounting: runtime.TrackElapsed stamps
+//     _created_time / _elapsed_time into the output map so the
+//     dataflow-result UI can show per-node timing without each
+//     component repeating the bookkeeping.
+//
+// Invocation errors identify the component by display name, falling back to the
+// cpn_id when no display name is available.
 //
 // The output map is tagged with __cpn_id__ before return so statePost
 // can attribute the result; if the component already populated that
 // key it is overwritten with the canvas-controlled value to keep
 // attribution authoritative.
-func realComponentBody(cpnID, componentClass string, comp runtime.Component) nodeBodyFn {
+func realComponentBody(cpnID, componentClass, displayName string, comp runtime.Component) nodeBodyFn {
+	return realComponentBodyWithOptions(cpnID, componentClass, displayName, comp, runtime.ComponentExecutionOptions{})
+}
+
+func realComponentBodyWithOptions(cpnID, componentClass, displayName string, comp runtime.Component, opts runtime.ComponentExecutionOptions) nodeBodyFn {
+	logName := strings.TrimSpace(displayName)
+	if logName == "" {
+		logName = cpnID
+	}
 	return func(ctx context.Context, in map[string]any) (map[string]any, error) {
-		timeout := resolveTimeout(componentClass)
-		cctx, cancel := context.WithTimeout(ctx, timeout)
+		// The framework imposes no wall-clock deadline on component execution.
+		// Long-running components (notably knowledge compilation, which fans out
+		// over many model calls) exceed any fixed ceiling and would otherwise
+		// fail with "context deadline exceeded". We derive a cancellation-only
+		// context so a cancelled task (parent cancel) still interrupts the
+		// component mid-run, while no arbitrary timeout is applied. Per-call
+		// model deadlines remain enforced at the model driver.
+		cctx, cancel := context.WithCancel(ctx)
 		defer cancel()
-		out, err := comp.Invoke(cctx, in)
-		if err != nil {
-			switch {
-			case errors.Is(err, context.DeadlineExceeded):
-				return nil, fmt.Errorf("canvas: component %q invoke: timeout after %s: %w",
-					cpnID, timeout, err)
-			case errors.Is(err, context.Canceled):
-				return nil, fmt.Errorf("canvas: component %q invoke: cancelled: %w", cpnID, err)
+		// Bind the node id into the fraction reporter so the component's
+		// runtime.ReportComponentFraction calls are attributed to this node
+		// without the component knowing its own cpnID.
+		cctx = runtime.BindComponentFraction(cctx, cpnID)
+
+		var out map[string]any
+		var componentOut map[string]any
+		invokeErr := runtime.TrackProgress(cpnID, runtime.ProgressCallbackFromContext(ctx), func() error {
+			var e error
+			out, e = runtime.TrackElapsed(componentClass, func() (map[string]any, error) {
+				componentOut, e = comp.Invoke(runtime.WithComponentExecutionOptions(cctx, opts), dao.DB, in)
+				return componentOut, e
+			})
+			if out == nil {
+				out = componentOut
 			}
-			return nil, fmt.Errorf("canvas: component %q invoke: %w", cpnID, err)
+			return e
+		})
+		if invokeErr != nil {
+			switch {
+			case errors.Is(invokeErr, context.Canceled):
+				// A user cancel is a normal control path; the authoritative
+				// "Task ... cancelled" line is logged by the service layer, so
+				// keep this at debug to avoid duplicate noise.
+				common.Debug("agent: component invoke cancelled",
+					zap.String("component_id", cpnID),
+					zap.String("component_class", componentClass))
+				return out, fmt.Errorf("agent: component %q invoke: cancelled: %w", logName, invokeErr)
+			case errors.Is(invokeErr, context.DeadlineExceeded):
+				common.Error("agent: component invoke failed", invokeErr,
+					zap.String("component_id", cpnID),
+					zap.String("component_class", componentClass))
+				return out, fmt.Errorf("agent: component %q invoke: context deadline exceeded: %w", logName, invokeErr)
+			default:
+				// Surface the failure as a structured log line. The wrapped error
+				// already carries the full cause chain (e.g. deepseek DNS/timeout),
+				// but without this the failure only showed up as a generic
+				// "Task ... failed" line with no clear cause in the logs.
+				common.Error("agent: component invoke failed", invokeErr,
+					zap.String("component_id", cpnID),
+					zap.String("component_class", componentClass))
+				return out, fmt.Errorf("agent: component %q invoke: %w", logName, invokeErr)
+			}
 		}
 		if out == nil {
 			out = make(map[string]any, 1)
@@ -220,10 +381,12 @@ func placeholderBody(cpnID string) nodeBodyFn {
 // the body directly), the wrapper degrades to a plain invocation:
 // the body still runs, its output is still tagged with __cpn_id__,
 // but no state snapshot is injected and no result is persisted.
-func withStateBracket(body nodeBodyFn) nodeBodyFn {
+func withStateBracket(cpnID, componentName string, body nodeBodyFn) nodeBodyFn {
 	return func(ctx context.Context, in map[string]any) (map[string]any, error) {
-		state, _, _ := runtime.GetStateFromContext[*runtime.CanvasState](ctx)
+		originalIn := in
+		state, _ := runtime.GetStateFromContext(ctx)
 		if state != nil {
+			nodeStartedAt(ctx, state, cpnID, componentName, componentName, originalIn)
 			if in == nil {
 				in = map[string]any{}
 			}
@@ -237,20 +400,38 @@ func withStateBracket(body nodeBodyFn) nodeBodyFn {
 		}
 		out, err := body(ctx, in)
 		if err != nil {
+			if state != nil {
+				if invocations, ok := out["tool_invocations"]; ok {
+					state.SetVar(cpnID, "tool_invocations", invocations)
+				}
+				nodeFinishedNow(ctx, state, cpnID, componentName, componentName, err)
+			}
 			return nil, err
 		}
-		if state == nil || out == nil {
+		if state == nil {
 			return out, nil
 		}
-		cpnID, _ := out["__cpn_id__"].(string)
-		if cpnID == "" {
+		if out == nil {
+			nodeFinishedNow(ctx, state, cpnID, componentName, componentName, nil)
+			return out, nil
+		}
+		outputCpnID, _ := out["__cpn_id__"].(string)
+		if outputCpnID == "" {
+			nodeFinishedNow(ctx, state, cpnID, componentName, componentName, nil)
 			return out, nil
 		}
 		for k, v := range out {
-			if k == "__cpn_id__" || k == "state" || k == "__legacy_noop__" {
+			if k == "__cpn_id__" || k == "__legacy_noop__" {
 				continue
 			}
-			state.SetVar(cpnID, k, v)
+			state.SetVar(outputCpnID, k, v)
+		}
+		if runtime.IsDeferredStream(out["content"]) {
+			runtime.RegisterDeferredNode(ctx, cpnID, func(nodeErr error) {
+				nodeFinishedNow(ctx, state, cpnID, componentName, componentName, nodeErr)
+			})
+		} else {
+			nodeFinishedNow(ctx, state, cpnID, componentName, componentName, nil)
 		}
 		return out, nil
 	}

@@ -1,129 +1,168 @@
-# RAGFlow Project Instructions for GitHub Copilot
+# RAGFlow Instructions
 
-This file provides context, build instructions, and coding standards for the RAGFlow project.
-It is structured to follow GitHub Copilot's [customization guidelines](https://docs.github.com/en/copilot/concepts/prompting/response-customization).
+Use this file as the local operating guide for the current codebase. Prefer the code and the current AGENTS.md over any older convention or remembered project shape.
 
-## 0. Fork Branches and Documentation
+## Fork Branches and Documentation
 
 - Use `agentic-rag`, the default branch of the `joe-ieta/ragflow` fork (`origin`), for project development and releases. Start project topic branches from `agentic-rag` and target it when opening project pull requests.
 - The [branch protection ruleset](https://github.com/joe-ieta/ragflow/rules/28865639) requires the GitHub Actions `scaffold` job from `Agentic RAG checks` to pass before merging a pull request into `agentic-rag`. Verify the result for the latest PR commit before merging.
-- The `scaffold` job runs Lefthook pre-commit in read-only mode on changed files that remain in the checkout. Push checks use the full push range. PR checks compare the proposed merge result with the target branch. The job also runs the project development checks.
+- The `scaffold` job runs Lefthook in read-only mode on changed files that remain in the checkout. Push checks use the full push range. PR checks compare the proposed merge result with the target branch. When the event introduces the pinned upstream release, Lefthook checks event files that differ from that release. The job also runs the project development checks.
 - Keep local `main` an upstream mirror of `infiniflow/ragflow` (`upstream/main`). Sync it with fast-forward updates only. The fork's `origin/main` preserves the earlier fork history. Keep project commits on the fork development line.
 - Adopt upstream changes on a separate integration branch based on `agentic-rag`. Record the upstream commit being integrated and validate the affected components before merging into `agentic-rag`.
 - Keep project-specific design, research, development and release documents under `docs/agentic-rag/`. Update its [index](docs/agentic-rag/README.md) when adding or moving a document. Keep shared RAGFlow guides in their existing directories.
 - Follow the [development and upstream sync guide](docs/agentic-rag/02-development.md) and run `pwsh -NoProfile -File tools/agentic-rag/check.ps1` from the repository root before merging project changes.
 
-## 1. Project Overview
-RAGFlow is an open-source RAG (Retrieval-Augmented Generation) engine based on deep document understanding. It is a full-stack application with a Python backend and a React/TypeScript frontend.
+## Core Stance
+- Treat legacy code as liability, not as a compatibility target.
+- Prefer deletion over shims, deprecated branches, wrapper APIs, and dual-track migration notes.
+- If old and new implementations coexist, converge to one path unless an external contract forces compatibility.
+- Remove dead tests, commented-out code, stale docs, and "move later" notes instead of preserving them.
+- Reduce public surface area when a helper can be made private or internal.
+- Keep refactors centered on the owning abstraction, not on adjacent compatibility layers.
 
-- **Backend**: Python 3.10+ (Flask/Quart)
-- **Frontend**: TypeScript, React, UmiJS
-- **Architecture**: Microservices based on Docker.
-  - `api/`: Backend API server.
-  - `rag/`: Core RAG logic (indexing, retrieval).
-  - `deepdoc/`: Document parsing and OCR.
-  - `web/`: Frontend application.
+## Current stack
+- Backend: Go implements the API, admin, ingestor, and syncer modes in `cmd/ragflow_server.go`; the CLI runs from `cmd/ragflow-cli.go`. The Docker entrypoint starts the Go services according to its command-line flags, and the frontend development server uses fixed Go backend proxy routes.
+- Frontend: React + TypeScript + Vite in `web/`. When working under `web/`, read and follow `web/AGENTS.md` for frontend conventions.
+- The Go module contains the server, ingestion, parsing, agent runtime, CLI, and supporting services.
+- Runtime services commonly include MySQL/PostgreSQL, Kvrocks, NATS JetStream, MinIO, ClickHouse, and Elasticsearch/Infinity/OpenSearch depending on configuration.
 
-## 2. Directory Structure
-- `api/`: Backend API server (Flask/Quart).
-  - `apps/`: API Blueprints (Knowledge Base, Chat, etc.).
-  - `db/`: Database models and services.
-- `rag/`: Core RAG logic.
-  - `llm/`: LLM, Embedding, and Rerank model abstractions.
-- `deepdoc/`: Document parsing and OCR modules.
-- `agent/`: Agentic reasoning components.
-- `web/`: Frontend application (React + UmiJS).
-- `docker/`: Docker deployment configurations.
-- `sdk/`: Python SDK.
-- `test/`: Backend tests.
+## Go server development
+- Implement server features in Go and use the Go API from the frontend. Python remains in the client SDK, resource preparation, hooks, and test tooling.
 
-## 3. Build Instructions
+## Code Layout to Expect
+- `cmd/ragflow_server.go`: Go entrypoint for the API, admin, ingestor, and syncer modes (`--api`, `--admin`, `--ingestor`, `--syncer`).
+- `cmd/ragflow-cli.go`: Go CLI entrypoint.
+- `internal/`: main Go application code. Important subtrees:
+- `internal/agent/`: Go agent runtime, canvas execution, components, tool bindings, workflow helpers.
+- `internal/admin/`: Go admin routes, handlers, and services.
+- `internal/binding/cpp/`: C++ tokenizer binding built by `build.sh` for the Go server.
+- `internal/cli/`: CLI parsing, HTTP transport, command execution, response formatting.
+- `internal/dao/`: Go data-access layer and persistence-facing helpers.
+- `internal/deepdoc/`: Go DeepDOC integrations, especially native-backed PDF/DOCX parsing.
+- `internal/engine/`: search/index backends such as Elasticsearch and Infinity.
+- `internal/entity/`: shared Go entities and model definitions.
+- `internal/handler/`: HTTP handlers and route-facing request logic.
+- `internal/ingestion/`: Go ingestion pipeline, canvas adapter, components, wiring, service orchestration.
+- `internal/ingestion/component/`: stage implementations such as file/parser/chunker/tokenizer/extractor.
+- `internal/ingestion/pipeline/`: DSL translation, canvas-driven execution, checkpoints, resume/run logic.
+- `internal/parser/`: parser and chunk libraries used by ingestion and other Go paths.
+- `internal/parser/parser/`: typed parse-result parsers for markdown/html/pdf/docx/xlsx/text and related families.
+- `internal/parser/chunk/`: chunk operator library and DSL/typed execution helpers.
+- `internal/service/`: higher-level business services used by handlers and server flows.
+- `internal/storage/`: storage backends and in-memory test doubles.
+- `internal/router/`: HTTP route registration.
+- `internal/server/`: server bootstrap/config wiring.
+- `internal/syncer/`: Go file synchronization service and connectors.
+- `internal/rag/`: Go retrieval and RAG logic.
+- `internal/harness/`: Go runtime harness and supporting execution code.
+- `web/`: frontend application.
+- `docker/`: local and production compose files.
+- `sdk/python/`: Python client SDK.
+- `tools/scripts/download_dev_deps.py` and `deps/download_deps.py`: Python downloaders for the Go build's dependencies. `download_dev_deps.py` pulls the native static libraries (pdfium, pdf_oxide, office_oxide, onnxruntime) that `build.sh` links; `download_deps.py` pulls the runtime resources (cl100k BPE table, DeepDoc models, embedding tokenizer assets). Versions and URLs are defined inline in each downloader (`tools/scripts/download_dev_deps.py` for native static libraries, `deps/download_deps.py` for runtime resources); the tokenizer assets are inlined as `TOKENIZER_ASSETS` in each downloader. Replace these with non-Python preparation before removing Python dependencies.
+- `test/`: API and integration test tooling.
 
-### Backend (Python)
-The project uses **uv** for dependency management.
+## Go-Specific Rules
+- Treat `internal/ingestion`, `internal/parser`, and `internal/deepdoc` as actively refactored code. Prefer collapsing duplicate paths over preserving transitional wrappers.
+- Do not add or preserve deprecated Go APIs just to ease migration inside the repo.
+- Remove commented-out Go code instead of leaving recovery notes in place.
+- Keep package comments and doc comments aligned with the current runtime path, not with migration history.
 
-1. **Setup Environment**:
-   ```bash
-   uv sync --python 3.13 --all-extras
-   uv run python3 ragflow_deps/download_deps.py
-   ```
+## Enterprise stubs
+Enterprise-only code lives in the downstream enterprise repository, never here: it is written as `*_ee.go` / `*_ee_test.go` files carrying `//go:build ee`. This tree keeps only what the open-source build needs:
 
-2. **Run Server**:
-   - **Pre-requisite**: Start dependent services (MySQL, ES/Infinity, Redis, MinIO).
-     ```bash
-     docker compose -f docker/docker-compose-base.yml up -d
-     ```
-   - **Launch**:
-     ```bash
-     source .venv/bin/activate
-     export PYTHONPATH=$(pwd)
-     bash docker/launch_backend_service.sh
-     ```
+- A capability the shared code cannot implement open-source gets a `stub.go` in the same package with `//go:build !ee`, exposing exactly the surface the shared call sites use.
+- A capability that is absent from this tree altogether needs no stub: the downstream repository carries that file and its build tag on its own.
+- Keep stubs minimal: when shared code calls several enterprise functions in a row, collapse them into one entry point instead of stubbing each one.
+- Review every stub from the caller's side: it returns a zero value or an error, and the open-source build still has to behave correctly — the call site needs the fallback that keeps normal operation intact.
+- Never inline enterprise content into a shared file (a config section, an environment variable, a frontend module). The edition is selected by build tags or by an environment variable, and the enterprise repository ships the counterpart file.
+- Both trees must build: this one with `bash build.sh --go`, the enterprise one with `RAGFLOW_GO_TAGS=ee bash build.sh --go`.
+- New tests are Go tests run through `bash build.sh --test`, never pytest. Integration and system tests must exercise the real implementation — no mocks or stubs of the code under test.
 
-### Frontend (TypeScript/React)
-Located in `web/`.
+## GORM query traps
+- **Never pass a bare string ID as the second argument to `Take`/`First`** (e.g. `Take(&x, id)`). Under GORM v1.25.7 a non-numeric string is treated as a raw SQL condition and concatenated into the `WHERE` clause: `Take(&x, "88b17c7a...")` emits `WHERE 88b17c7a... LIMIT 1`, which MySQL rejects with `Error 1054 (42S22): Unknown column '...' in 'where clause'`. Only strings that parse via `strconv.Atoi` are treated as primary-key values, so this bug is invisible for integer IDs and catastrophic for UUID primary keys. Always bind explicitly: `Take(&x, "id = ?", id)` or `Where("id = ?", id).Take(&x)`.
+- When you change a query form across many files, verify the generated SQL with a `Session(&gorm.Session{DryRun: true})` probe before relying on it. A passing unit test with no rows and a broken `WHERE` clause look identical unless the SQL is inspected.
 
-1. **Install Dependencies**:
-   ```bash
-   cd web
-   npm install
-   ```
+## Database migrations
+- Use `internal/entity/` and `internal/dao/migration.go` for the server schema. Check existing indexes by column set and use named `uniqueIndex` tags for single-column uniqueness.
+- Follow the [official v0-to-v1 migration guide](docs/administrator/upgrade_and_migration/upgrade_from_v0_to_v1.md) before deploying against existing data.
 
-2. **Run Dev Server**:
-   ```bash
-   npm run dev
-   ```
-   Runs on port 8000 by default.
+## Go Test Tiers
+Go tests are classified by build tag. Tag a test file with `//go:build <tier>` placed before the `package` clause. Run them through `build.sh` so the required CGO configuration and native libraries are available.
 
-### Docker Deployment
-To run the full stack using Docker:
+| Tier | Build tag | Runs by default? | Needs |
+|---|---|---|---|
+| Unit | (none) | Yes (`bash build.sh --test`) | Native CGO static libs; no external services — uses in-memory SQLite, miniredis, or `httptest` stubs. |
+| Integration | `integration` | No (`-tags integration`) | A real service: MySQL/MinIO/Elasticsearch/Infinity/LLM. Single component, reasonably fast. |
+| E2E | `e2e` | No (`-tags e2e`) | Full cross-component pipeline (ingest → index → retrieve) against real services; heavy/slow. |
+| Manual | `manual` | No (`-tags manual`) | Very slow/expensive (deepdoc render/parity/snapshot/bench). **Local opt-in ONLY — never run in CI.** |
+| Native (orthogonal) | `cgo` / `!cgo` | `cgo` auto-satisfies under CGO_ENABLED=1 | Native static libs (`office_oxide`/`pdfium`/`pdf_oxide`). Combine with tiers, e.g. `//go:build cgo && integration`. |
+
+Run tiers locally via `build.sh`:
 ```bash
-cd docker
-docker compose -f docker-compose.yml up -d
+bash build.sh --test                      # unit tier (no tags)
+bash build.sh --test-integration ./...    # integration tier
+bash build.sh --test-e2e                  # e2e tier
+bash build.sh --test-manual               # manual tier (very slow)
+bash build.sh --test-all                  # integration + e2e (never includes manual)
+```
+Rules:
+- New tests that touch a real external service MUST carry `integration`/`e2e`/`manual` — do not rely on `t.Skip` + env vars to soft-isolate them in the default unit run. Keep an env guard as a harmless secondary safety net if desired.
+- `manual` is never wired into CI or any automated pipeline.
+- `unit` (no tag) must stay free of external-service dependencies so `bash build.sh --test` runs without MySQL/MinIO/ES/Infinity/LLM. The native CGO static libraries (`office_oxide`/`pdfium`/`pdf_oxide`) are still required at build time and are wired by `build.sh --test`; that is expected, not an external service.
+
+## Working Rules
+- When reviewing documentation or code, inspect the full affected path and report all verifiable findings in one review; do not return after only a few findings and expose further issues in later rounds.
+- When handling review comments, independently verify each substantive claim against the current code or tests before accepting, rejecting, or acting on it.
+- Before editing, inspect the nearest code path that actually owns the behavior.
+- For server changes, work in the Go implementation. If a Python behavior is still needed, port it to Go and test the Go path before removing the Python code.
+- Keep changes small and local unless the task is explicitly a broader refactor.
+- Prefer one implementation path instead of preserving old and new versions side by side.
+- Preserve behavior with focused tests when the behavior is still valid; do not keep tests that protect obsolete behavior.
+- If a surface is only there for compatibility, remove it unless the user asks to keep it.
+- Do not add new compatibility wording in comments or docs.
+- When a maintainer takes over a community PR, a new commit generated by rewriting history (e.g. `merge`, `rebase -i`) must preserve the original author and add the maintainer as co-author (via a `Co-authored-by:` trailer) instead of overwriting the author with the maintainer alone.
+
+## Commands
+### Go backend
+```bash
+bash build.sh --all                         # build native code and Go server
+bash build.sh --go                          # build Go server with native library already built
+bash build.sh --test ./internal/handler/... # targeted unit tests
+bash build.sh --test                        # all unit tests
+bash build.sh --test-integration ./...      # integration tests; requires real services
+bash build.sh --test-e2e                    # full-pipeline tests; requires real services
+bash build.sh --test-manual                 # local opt-in only
+bash build.sh --test-all                    # integration + e2e; excludes manual
 ```
 
-## 4. Testing Instructions
+Native libraries, Go DeepDoc models, tokenizer assets, and `deps/cl100k_base.tiktoken` come from `tools/scripts/download_dev_deps.py` (native static libs) and `deps/download_deps.py` (models, cl100k, tokenizer assets); run them with `uv run`. Build the Go resource image with `cd deps && docker build -f Dockerfile -t infiniflow/ragflow_deps:latest .` after downloading the resources.
 
-### Backend Tests
-- **Run All Tests**:
-  ```bash
-  uv run pytest
-  ```
-- **Run Specific Test**:
-  ```bash
-  uv run pytest test/test_api.py
-  ```
+### Frontend
+```bash
+cd web
+npm install
+npm run dev
+npm run build
+npm run lint
+npm run test
+npm run type-check
+```
 
-### Frontend Tests
-- **Run Tests**:
-  ```bash
-  cd web
-  npm run test
-  ```
+## Validation Preference
+- Run the narrowest relevant test, lint, or build command after a change.
+- For backend changes, first run package-scoped `bash build.sh --test ./path/to/package/...`. Run the integration or e2e tier when the changed behavior needs real services or a full pipeline.
+- For frontend changes, prefer the touched-package lint, type-check, or test command.
+- Do not default to raw `go test`, `go build`, or IDE Run/Debug for Go in this repo. They often miss the required CGO flags and native static libraries (`office_oxide`, `pdfium-static`, `pdf_oxide`) that `build.sh` wires correctly.
+- After a Go build, execute the resulting binary's help command for each changed server mode; a successful link alone does not prove the binary starts. On this host, the original `build.sh` selected default LLD 18 and produced binaries that crashed before Go `main`; linking with LLD 20 started successfully. Verify the linker actually selected on Linux before trusting a new binary.
+- If Go native builds fail, inspect `build.sh` and `internal/development.md` before changing code. Common environment issues are missing downloaded native dependencies or an incompatible `ld.lld` on Linux.
 
-## 5. Coding Standards & Guidelines
-- **Python Formatting**: Use `ruff` for linting and formatting.
-  ```bash
-  ruff check
-  ruff format
-  ```
-- **Frontend Linting**:
-  ```bash
-  cd web
-  npm run lint
-  ```
-- **Git Hooks**. Run `lefthook install` after cloning. To run the local pre-commit checks manually, stage the files you intend to commit and run the following command.
-  ```bash
-  lefthook run pre-commit
-  ```
+## Git Hooks and Release Packaging
+- Run `lefthook install` after cloning. Stage the intended files before running `lefthook run pre-commit` locally. GitHub Actions also runs the upstream `web-checks` hook on changed frontend files.
+- Follow the [Agentic RAG release guide](docs/agentic-rag/03-release.md) for the v1.0.0-based application package. Shared base services belong to `ieta-znz-deploy`. Verify its v1 service contract, both archive architectures and checksums, and runtime results per platform.
+- The [legacy release packaging skill](.agents/skills/ragflow-release-packaging/SKILL.md) describes the 0.26.x application bundle.
 
-## 6. Local Release Packaging
-For building, updating, or validating the local Docker release, follow the [RAGFlow release packaging skill](.agents/skills/ragflow-release-packaging/SKILL.md). Use its read-only mode when asked to validate without releasing.
-
-Key constraints:
-- `E:\CodexDev\ragflow-release` is an application release only. Do not publish MySQL, MinIO, Valkey, Elasticsearch, or other third-party base containers from this project.
-- Shared third-party base containers are provided by the sibling deployment project `E:\CodexDev\ieta-znz-deploy`; follow its documents and scripts without modifying that project from this repository.
-- RAGFlow release scripts must check/start the required base capabilities through `ieta-znz-deploy` before starting the RAGFlow application container.
-- Preserve both `linux-amd64` and `linux-arm64` application image directories when packaging RAGFlow images.
-- Validate image architecture before skipping `docker load`; the shared versioned tag `ragflow-local:<version>` can point to either AMD64 or ARM64 after a build.
-- Re-run Compose parsing and archive checksum/platform checks after changing release scripts or application images. Record runtime validation separately for each platform.
+## Default review checklist
+- Remove instead of retaining `deprecated`, `legacy`, or compatibility-only code.
+- Collapse duplicate implementations to one path.
+- Drop stale comments and documentation that describe a superseded design.
+- Keep exported APIs only when the current code actually needs them.

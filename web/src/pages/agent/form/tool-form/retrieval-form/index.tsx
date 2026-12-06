@@ -4,41 +4,62 @@ import { FormContainer } from '@/components/form-container';
 import { MetadataFilter } from '@/components/metadata-filter';
 import { RerankFormFields } from '@/components/rerank';
 import { SimilaritySliderFormField } from '@/components/similarity-slider';
-import { TOCEnhanceFormField } from '@/components/toc-enhance-form-field';
+import { RerankCandidatesCountFormField } from '@/components/rerank-candidates-count-item';
+
 import { TopNFormField } from '@/components/top-n-item';
 import { Form } from '@/components/ui/form';
-import { UseKnowledgeGraphFormField } from '@/components/use-knowledge-graph-item';
+import {
+  useRevalidateStaleDatasetIds,
+  useStaleDatasetFormSchema,
+} from '@/hooks/use-stale-dataset-validation';
+
 import { zodResolver } from '@hookform/resolvers/zod';
 import { t } from 'i18next';
+import { omit } from 'lodash';
 import { useForm } from 'react-hook-form';
+import { useParams } from 'react-router';
 import { z } from 'zod';
+import { useOwnerTenantId } from '../../../context';
 import { DescriptionField } from '../../components/description-field';
 import { FormWrapper } from '../../components/form-wrapper';
 import {
-  EmptyResponseField,
   MemoryDatasetForm,
   RetrievalPartialSchema,
+  refineRetrievalBindings,
   useHideKnowledgeGraphField,
 } from '../../retrieval-form/next';
 import { useValues } from '../use-values';
 import { useWatchFormChange } from '../use-watch-change';
 
-export const FormSchema = z.object({
-  ...RetrievalPartialSchema,
-  description: z.string().optional(),
-});
+export const FormSchema = z
+  .object({
+    ...RetrievalPartialSchema,
+    description: z.string().optional(),
+  })
+  .superRefine(refineRetrievalBindings);
 
 const RetrievalForm = () => {
-  const defaultValues = useValues();
+  const defaultValues = omit(useValues(), 'top_k');
+
+  const ownerTenantId = useOwnerTenantId();
+  const { id: canvasID } = useParams();
+  const { formSchema, datasetsFetched } = useStaleDatasetFormSchema(
+    FormSchema,
+    defaultValues?.dataset_ids,
+    { canvasID },
+  );
 
   const form = useForm({
     defaultValues: defaultValues,
-    resolver: zodResolver(FormSchema),
+    resolver: zodResolver(formSchema),
+    mode: 'onChange',
   });
 
   const hideKnowledgeGraphField = useHideKnowledgeGraphField(form);
 
   useWatchFormChange(form);
+
+  useRevalidateStaleDatasetIds(form, datasetsFetched);
 
   return (
     <Form {...form}>
@@ -49,23 +70,22 @@ const RetrievalForm = () => {
           <FormContainer>
             <SimilaritySliderFormField
               similarityWeightName="keywords_similarity_weight"
-              similarityWeightType="keyword"
               isTooltipShown
             ></SimilaritySliderFormField>
+            <RerankCandidatesCountFormField></RerankCandidatesCountFormField>
             <TopNFormField></TopNFormField>
             {hideKnowledgeGraphField || (
               <>
-                <RerankFormFields></RerankFormFields>
+                <RerankFormFields
+                  ownerTenantId={ownerTenantId}
+                ></RerankFormFields>
                 <MetadataFilter canReference></MetadataFilter>
               </>
             )}
 
-            <EmptyResponseField></EmptyResponseField>
             {hideKnowledgeGraphField || (
               <>
                 <CrossLanguageFormField name="cross_languages"></CrossLanguageFormField>
-                <UseKnowledgeGraphFormField name="use_kg"></UseKnowledgeGraphFormField>
-                <TOCEnhanceFormField name="toc_enhance"></TOCEnhanceFormField>
               </>
             )}
           </FormContainer>

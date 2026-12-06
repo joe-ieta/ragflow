@@ -6,7 +6,7 @@ import (
 	"ragflow/internal/harness/core/schema"
 )
 
-// ---- NewEventSenderModelWrapper creates a handler that sends model output events.
+// NewEventSenderModelWrapper creates a handler that sends model output events.
 // Place this in the Handlers chain to control WHERE events are emitted:
 // - Innermost position (last in Handlers list): events contain original (unmodified) model output
 // - Outermost position (first in Handlers list): events contain fully processed output
@@ -20,7 +20,7 @@ type eventSenderModelHandler[M MessageType] struct{}
 
 func (h *eventSenderModelHandler[M]) WrapModel(ctx context.Context, m Model[M], mc *TypedModelContext[M]) (Model[M], error) {
 	ec := getReActExecCtx[M](ctx)
-	if ec == nil {
+	if !ec.canSend() {
 		return m, nil
 	}
 	return wrapModelWithEventSender(m, ec), nil

@@ -197,6 +197,8 @@ export default {
       parserRequired: 'Методът за разделяне е задължителен',
     },
     knowledgeDetails: {
+      reselectParserAfterUploadHint:
+        'Продължете с качването и системата автоматично ще превключи тези файлове към поддържана вградена конфигурация за анализиране.',
       metadata: {
         selectFiles: 'Избрани {{count}} файла',
         fieldNameInvalid:
@@ -311,7 +313,7 @@ export default {
       webCrawl: 'Уеб обхождане',
       chunkNumber: 'Фрагменти',
       uploadDate: 'Дата на качване',
-      chunkMethod: 'Метод за разделяне',
+      parsingMode: 'Режим на обработка',
       enabled: 'Активирай',
       disabled: 'Деактивирай',
       action: 'Действие',
@@ -329,13 +331,13 @@ export default {
         'Проведете тест за извличане, за да проверите дали RAGFlow може да възстанови предвиденото съдържание за LLM. Ако сте коригирали настройките по подразбиране, като тегло на сходство по ключови думи или праг на сходство, за да постигнете оптимални резултати, имайте предвид, че тези промени няма да бъдат автоматично запазени. Трябва да ги приложите в настройките на чат асистента или в настройките на компонента за извличане.',
       similarityThreshold: 'Праг на сходство',
       similarityThresholdTip:
-        'RAGFlow използва или комбинация от претеглено сходство по ключови думи и претеглено векторно косинусно сходство, или комбинация от претеглено сходство по ключови думи и претеглена оценка за преподреждане при извличане. Този параметър задава прага за сходство между потребителската заявка и фрагментите. Всеки фрагмент с оценка за сходство под този праг ще бъде изключен от резултатите. По подразбиране прагът е зададен на 0.2.',
+        'При извличане RAGFlow използва или комбинация от претеглено сходство по ключови думи и претеглено векторно косинусно сходство, или комбинация от претеглено сходство по ключови думи и претеглена оценка за преподреждане, когато е избран модел за преподреждане. Този параметър задава прага за сходство между потребителската заявка и фрагментите. Всеки фрагмент с оценка за сходство под този праг ще бъде изключен от резултатите. По подразбиране прагът е зададен на 20. Това означава, че ще бъдат извлечени само фрагменти с оценка за хибридно сходство 20 или по-висока. Ако теглото на векторното сходство е зададено на 0, този праг не се прилага.',
       vectorSimilarityWeight: 'Тегло на векторно сходство',
       vectorSimilarityWeightTip:
-        'Задава теглото на сходство по ключови думи в комбинираната оценка за сходство, използвано с векторно косинусно сходство или с оценка за преподреждане. Общата сума на двете тегла трябва да е равна на 1.0.',
+        'Задава теглото на векторното сходство в комбинираната оценка за сходство, използвано с векторно косинусно сходство или с оценка за преподреждане. Общата сума на двете тегла трябва да е равна на 1.0.',
       keywordSimilarityWeight: 'Тегло на сходство по ключови думи',
       keywordSimilarityWeightTip:
-        'Задава теглото на сходство по ключови думи в комбинираната оценка за сходство, използвано с векторно косинусно сходство или с оценка за преподреждане. Общата сума на двете тегла трябва да е равна на 1.0.',
+        'Задава теглото на сходството по ключови думи в комбинираната оценка за сходство. Общата сума на теглата за векторно сходство и сходство по ключови думи трябва да е равна на 1.0.',
       testText: 'Тестов текст',
       testTextPlaceholder: 'Въведете вашия въпрос тук!',
       testingLabel: 'Изпълни',
@@ -352,6 +354,7 @@ export default {
       runningStatus2: 'ОТМЕНЕНО',
       runningStatus3: 'УСПЕХ',
       runningStatus4: 'НЕУСПЕХ',
+      runningStatusQueued: 'На опашка',
       pageRanges: 'Диапазон на страници',
       pageRangesTip:
         'Диапазон от страници за обработка; страниците извън този диапазон няма да бъдат обработени.',
@@ -391,11 +394,11 @@ export default {
       childrenDelimiterTip:
         'Разделителят може да се състои от един или повече специални символа. Ако са повече символи, уверете се, че са оградени с обратни кавички (``). Например, ако конфигурирате разделителите си така: \\n`##`;, текстовете ви ще бъдат разделени при нов ред, двоен хеш (##) и точка и запетая.',
       html4excel: 'Excel към HTML',
-      html4excelTip: `Използвайте с метода за разделяне General. Когато е деактивирано, електронните таблици (XLSX или XLS(Excel 97-2003)) в базата от знания ще бъдат обработени като двойки ключ-стойност. Когато е активирано, те ще бъдат обработени като HTML таблици, разделяйки всеки 12 реда, ако оригиналната таблица има повече от 12 реда. Вижте https://ragflow.io/docs/dev/enable_excel2html за подробности.`,
+      html4excelTip: `Използвайте с метода за разделяне General. Когато е деактивирано, електронните таблици (XLSX или XLS(Excel 97-2003)) в базата от знания ще бъдат обработени като двойки ключ-стойност. Когато е активирано, те ще бъдат обработени като HTML таблици, разделяйки всеки 12 реда, ако оригиналната таблица има повече от 12 реда. Вижте https://ragflow.io/docs/dataset_configuration#other-format-processing-configuration за подробности.`,
       autoKeywords: 'Авто-ключови думи',
-      autoKeywordsTip: `Автоматично извлича N ключови думи за всеки фрагмент, за да увеличи класирането им за заявки, съдържащи тези ключови думи. Имайте предвид, че допълнителни токени ще бъдат консумирани от индексиращия модел, указан в 'Конфигурация'. Можете да проверите или актуализирате добавените ключови думи за фрагмент от списъка с фрагменти. За подробности вижте https://ragflow.io/docs/dev/autokeyword_autoquestion.`,
+      autoKeywordsTip: `Автоматично извлича N ключови думи за всеки фрагмент, за да увеличи класирането им за заявки, съдържащи тези ключови думи. Имайте предвид, че допълнителни токени ще бъдат консумирани от индексиращия модел, указан в 'Конфигурация'. Можете да проверите или актуализирате добавените ключови думи за фрагмент от списъка с фрагменти. За подробности вижте https://ragflow.io/docs/dataset_configuration#content-enhancement-configuration.`,
       autoQuestions: 'Авто-въпроси',
-      autoQuestionsTip: `Автоматично извлича N въпроса за всеки фрагмент, за да увеличи класирането им за заявки, съдържащи тези въпроси. Можете да проверите или актуализирате добавените въпроси за фрагмент от списъка с фрагменти. Тази функция няма да наруши процеса на разделяне при грешка, но може да добави празен резултат към оригиналния фрагмент. Имайте предвид, че допълнителни токени ще бъдат консумирани от индексиращия модел, указан в 'Конфигурация'. За подробности вижте https://ragflow.io/docs/dev/autokeyword_autoquestion.`,
+      autoQuestionsTip: `Автоматично извлича N въпроса за всеки фрагмент, за да увеличи класирането им за заявки, съдържащи тези въпроси. Можете да проверите или актуализирате добавените въпроси за фрагмент от списъка с фрагменти. Тази функция няма да наруши процеса на разделяне при грешка, но може да добави празен резултат към оригиналния фрагмент. Имайте предвид, че допълнителни токени ще бъдат консумирани от индексиращия модел, указан в 'Конфигурация'. За подробности вижте https://ragflow.io/docs/dataset_configuration#content-enhancement-configuration.`,
       redo: 'Искате ли да изчистите съществуващите {{chunkNum}} фрагменти?',
       setMetaData: 'Задай метаданни',
       pleaseInputJson: 'Моля, въведете JSON',
@@ -425,8 +428,9 @@ export default {
       reRankModelWaring: 'Моделът за преподреждане е много времеемък.',
     },
     knowledgeConfiguration: {
+      builtInSuffix: ' (built in)',
       globalIndexModelTip:
-        'Използва се за генериране на графове на знанията, RAPTOR, авто-метаданни, авто-ключови думи и авто-въпроси. Производителността на модела влияе на качеството на генерирането.',
+        'Използва се за генериране на авто-метаданни, авто-ключови думи и авто-въпроси. Производителността на модела влияе на качеството на генерирането.',
       globalIndexModel: 'Индексиращ модел',
       settings: 'Настройки',
       autoMetadataTip: `Автоматично генериране на метаданни. Прилага се за нови файлове по време на обработка. Съществуващите файлове изискват повторна обработка за актуализация (фрагментите се запазват). Имайте предвид, че допълнителни токени ще бъдат консумирани от индексиращия модел, указан в 'Конфигурация'.`,
@@ -450,10 +454,8 @@ export default {
       paddleocrApiUrlPlaceholder:
         'напр. https://paddleocr-server.com/layout-parsing',
       paddleocrAccessToken: 'AI Studio токен за достъп',
-      paddleocrAccessTokenTip:
-        'Токен за достъп до PaddleOCR API (незадължителен)',
-      paddleocrAccessTokenPlaceholder:
-        'Вашият AI Studio токен (незадължителен)',
+      paddleocrAccessTokenTip: 'Токен за достъп до PaddleOCR API',
+      paddleocrAccessTokenPlaceholder: 'Вашият AI Studio токен',
       paddleocrAlgorithm: 'PaddleOCR алгоритъм',
       paddleocrAlgorithmTip: 'Алгоритъм за използване при PaddleOCR обработка',
       paddleocrSelectAlgorithm: 'Изберете алгоритъм',
@@ -473,9 +475,6 @@ export default {
       linkSourceSetTip:
         'Управлявайте свързването на източник на данни с този набор',
       linkDataSource: 'Свържи източник на данни',
-      tocExtraction: 'PageIndex',
-      tocExtractionTip:
-        'За съществуващи фрагменти генерира йерархично съдържание (една директория на файл). По време на заявки, когато е активирано подобряване на директория, системата ще използва голям модел, за да определи кои елементи от директорията са релевантни на въпроса на потребителя, като по този начин идентифицира съответните фрагменти.',
       deleteGenerateModalContent: `
         <p>Изтриването на генерираните резултати от <strong class='text-text-primary'>{{type}}</strong>
         ще премахне всички извлечени обекти и връзки от този набор от данни.
@@ -501,7 +500,7 @@ export default {
       dataFlowPlaceholder: 'Моля, изберете конвейер.',
       buildItFromScratch: 'Изградете от нулата',
       dataFlow: 'Конвейер',
-      parseType: 'Тип обработка',
+      parsingMode: 'Режим на обработка',
       manualSetup: 'Избери конвейер',
       builtIn: 'Вграден',
       titleDescription:
@@ -524,8 +523,6 @@ export default {
         "Ако е зададено на 'Екип', всички членове на вашия екип ще могат да управляват базата от знания.",
       chunkTokenNumberTip:
         'Задава прага на токените за създаване на фрагмент. Сегмент с по-малко токени от този праг ще бъде комбиниран със следващите сегменти, докато броят на токените не надвиши прага, след което се създава фрагмент.',
-      chunkMethod: 'Метод за разделяне',
-      chunkMethodTip: 'Вижте съветите вдясно.',
       upload: 'Качване',
       english: 'Английски',
       chinese: 'Китайски',
@@ -543,6 +540,12 @@ export default {
       dialogueExamplesTitle: 'преглед',
       methodEmpty:
         'Тук ще се покаже визуално обяснение на категориите на базата от знания',
+      audio: `<p>Поддържани файлови формати: <b>WAV, MP3, AAC, FLAC, OGG</b> и други често срещани аудио формати.</p>
+<p>Този метод транскрибира аудио файловете в текст с помощта на модел за преобразуване на реч в текст.</p>`,
+      email: `<p>Поддържани файлови формати: <b>EML</b> и <b>MSG</b>.</p>
+<p>Този метод анализира имейл файлове, извличайки полетата от заглавката (като От, До, CC, Тема и Дата), съдържанието на писмото и прикачените файлове.</p>`,
+      knowledgeCompiler: `<p>Този конвейер анализира и разделя файловете на части, след което компилира частите в структурирани единици знания (граф на знанията, уики, RAPTOR, мисловна карта или навигация в набора от данни) чрез компонента Knowledge Compiler.</p>
+<p>Компилираните единици знания се издават като части, обединени в потока от части, което е идеално за изграждане на извличаем слой знания върху разделените документи.</p>`,
       book: `<p>Поддържани файлови формати: <b>DOCX</b>, <b>PDF</b>, <b>TXT</b>.</p><p>
       За всяка книга в PDF, моля задайте <i>диапазон на страници</i>, за да премахнете нежелана информация и да намалите времето за анализ.</p>`,
       laws: `<p>Поддържани файлови формати: <b>DOCX</b>, <b>PDF</b>, <b>TXT</b>.</p><p>
@@ -630,7 +633,7 @@ export default {
 `,
       useRaptor: 'RAPTOR',
       useRaptorTip:
-        'RAPTOR може да се използва за задачи с многостъпково отговаряне на въпроси. Навигирайте до страницата с файлове, натиснете Генерирай > RAPTOR, за да го активирате. Вижте https://ragflow.io/docs/dev/enable_raptor за подробности.',
+        'RAPTOR може да се използва за задачи с многостъпково отговаряне на въпроси. Навигирайте до страницата с файлове, натиснете Генерирай > RAPTOR, за да го активирате. Вижте https://ragflow.io/docs/knowledge_compilation/built_in_templates_and_dedicated_configuration#tree за подробности.',
       prompt: 'Подсказка',
       promptTip:
         'Използвайте системната подсказка, за да опишете задачата за LLM, укажете как да отговаря и очертайте други изисквания. Системната подсказка често се използва заедно с ключове (променливи), които служат като различни входни данни за LLM. Използвайте наклонена черта `/` или бутона (x), за да покажете ключовете за използване.',
@@ -654,7 +657,7 @@ The above is the content you need to summarize.`,
       entityTypes: 'Типове обекти',
       vietnamese: 'Виетнамски',
       pageRank: 'Page rank',
-      pageRankTip: `Можете да зададете по-висока PageRank оценка на конкретни бази от знания при извличане. Съответната оценка се добавя към хибридните оценки за сходство на извлечените фрагменти от тези бази, увеличавайки класирането им. Вижте https://ragflow.io/docs/dev/set_page_rank за подробности.`,
+      pageRankTip: `Можете да зададете по-висока PageRank оценка на конкретни бази от знания при извличане. Съответната оценка се добавя към хибридните оценки за сходство на извлечените фрагменти от тези бази, увеличавайки класирането им. Вижте https://ragflow.io/docs/dataset_configuration#basic-information за подробности.`,
       tagName: 'Таг',
       frequency: 'Честота',
       searchTags: 'Търсене на тагове',
@@ -662,7 +665,7 @@ The above is the content you need to summarize.`,
       tagTable: 'Таблица',
       tagSet: 'Набори от тагове',
       tagSetTip: `
-     <p>Изберете един или повече набори от тагове за автоматично маркиране на фрагменти в базата от знания. Вижте https://ragflow.io/docs/dev/use_tag_sets за подробности.</p>
+     <p>Изберете един или повече набори от тагове за автоматично маркиране на фрагменти в базата от знания. Вижте https://ragflow.io/docs/dataset_configuration#basic-information за подробности.</p>
 <p>Потребителската заявка също ще бъде автоматично маркирана.</p>
 Тази функция за автоматично маркиране подобрява извличането чрез добавяне на още един слой от специфични за домейна знания към съществуващия набор от данни.
 <p>Разлика между авто-таг и авто-ключова дума:</p>
@@ -677,7 +680,7 @@ The above is the content you need to summarize.`,
       addTag: 'Добави таг',
       useGraphRag: 'Граф на знанията',
       useGraphRagTip:
-        'Изграждане на граф на знанията върху фрагменти от файлове на текущата база от знания за подобряване на многостъпковото отговаряне на въпроси с вложена логика. Вижте https://ragflow.io/docs/dev/construct_knowledge_graph за подробности.',
+        'Изграждане на граф на знанията върху фрагменти от файлове на текущата база от знания за подобряване на многостъпковото отговаряне на въпроси с вложена логика. Вижте https://ragflow.io/docs/knowledge_compilation/built_in_templates_and_dedicated_configuration#graph за подробности.',
       graphRagMethod: 'Метод',
       graphRagMethodTip: `
       Light: (По подразбиране) Използва подсказки от github.com/HKUDS/LightRAG за извличане на обекти и връзки. Тази опция консумира по-малко токени, памет и изчислителни ресурси.</br>
@@ -780,7 +783,7 @@ The above is the content you need to summarize.`,
       topN: 'Top N',
       topNTip: `Не всички фрагменти с оценка за сходство над 'прага на сходство' ще бъдат изпратени до LLM. Тази настройка избира 'Top N' фрагменти от извлечените.`,
       variable: 'Променлива',
-      variableTip: `Използва се заедно с API-тата за управление на чат асистенти на RAGFlow. Променливите могат да помогнат за разработване на по-гъвкави стратегии за системни подсказки. Дефинираните променливи ще бъдат използвани от 'Системна подсказка' като част от подсказките за LLM. {knowledge} е запазена специална променлива, представляваща фрагменти от указаните бази от знания, и всички променливи трябва да бъдат оградени във фигурни скоби {} в 'Системна подсказка'. Вижте https://ragflow.io/docs/dev/set_chat_variables за подробности.`,
+      variableTip: `Използва се заедно с API-тата за управление на чат асистенти на RAGFlow. Променливите могат да помогнат за разработване на по-гъвкави стратегии за системни подсказки. Дефинираните променливи ще бъдат използвани от 'Системна подсказка' като част от подсказките за LLM. {knowledge} е запазена специална променлива, представляваща фрагменти от указаните бази от знания, и всички променливи трябва да бъдат оградени във фигурни скоби {} в 'Системна подсказка'. Вижте https://ragflow.io/docs/chat_configuration#system-prompt за подробности.`,
       add: 'Добави',
       key: 'Ключ',
       optional: 'Незадължително',
@@ -880,7 +883,7 @@ The above is the content you need to summarize.`,
       tavilyApiKeyTip:
         'Ако API ключът е зададен правилно тук, ще бъдат използвани уеб търсения базирани на Tavily за допълване на извличането от базата от знания.',
       tavilyApiKeyMessage: 'Моля, въведете вашия Tavily API ключ',
-      tavilyApiKeyHelp: 'Как да го получите?',
+      webSearchApiKeyHelp: 'Как да го получите?',
       crossLanguage: 'Крос-езиково търсене',
       crossLanguageTip: `Изберете един или повече езици за крос-езиково търсене. Ако не е избран език, системата търси с оригиналната заявка.`,
       createChat: 'Създай чат',
@@ -898,8 +901,6 @@ The above is the content you need to summarize.`,
       },
       cancel: 'Отказ',
       chatSetting: 'Настройки на чат',
-      tocEnhance: 'PageIndex',
-      tocEnhanceTip: `По време на обработката на документа е генерирана информация за съдържание (вижте опцията 'Активиране на извличане на съдържание' в метода General). Това позволява на големия модел да върне елементи от съдържанието, релевантни на заявката на потребителя, като използва тези елементи за извличане на свързани фрагменти и прилагане на тегло върху тях при сортирането.`,
       batchDeleteSessions: 'Групово изтриване',
       deleteSelectedConfirm: 'Изтриване на избраните {count} сесия(и)?',
       showChunkMetadata: 'Показване на метаданни за чанк',
@@ -915,12 +916,12 @@ The above is the content you need to summarize.`,
       keyInvalid: 'Вашият API ключ е невалиден.',
       deleteModel: 'Изтрий модел',
       bedrockCredentialsHint:
-        'Съвет: Оставете Access Key / Secret Key празни, за да използвате AWS IAM автентикация.',
-      awsAuthModeAccessKeySecret: 'Access Key',
+        'Съвет: Оставете ACCESS KEY / SECRET KEY празни, за да използвате AWS IAM автентикация.',
+      awsAuthModeAccessKeySecret: 'ACCESS KEY',
       awsAuthModeIamRole: 'IAM Role',
       awsAuthModeAssumeRole: 'Assume Role',
-      awsAccessKeyId: 'AWS Access Key ID',
-      awsSecretAccessKey: 'AWS Secret Access Key',
+      awsAccessKeyId: 'AWS ACCESS KEY ID',
+      awsSecretAccessKey: 'AWS SECRET ACCESS KEY',
       awsRoleArn: 'AWS Role ARN',
       awsRoleArnMessage: 'Моля, въведете AWS Role ARN',
       awsAssumeRoleTip:
@@ -997,6 +998,10 @@ The above is the content you need to summarize.`,
       gmailTokenTip: 'Качете OAuth JSON, генериран от Google Console.',
       dropboxDescription:
         'Свържете вашия Dropbox за синхронизиране на файлове и папки от избран акаунт.',
+      sitemapDescription:
+        'Свържете публичен sitemap.xml, за да синхронизирате изброените уеб страници и PDF документи с базата от знания.',
+      azure_devopsDescription:
+        'Свържете Azure DevOps, за да синхронизирате файловете на хранилището и заявките за изтегляне (pull requests).',
       bitbucketDescription:
         'Свържете Bitbucket за синхронизиране на PR съдържание.',
       bitbucketTopWorkspaceTip:
@@ -1143,15 +1148,15 @@ The above is the content you need to summarize.`,
       addedModels: 'Добавени модели',
       modelsToBeAdded: 'Модели за добавяне',
       addTheModel: 'Добави',
-      apiKey: 'API-Key',
+      apiKey: 'API Key',
       apiKeyMessage: 'Моля, въведете API ключа',
       apiKeyTip:
         'API ключът може да бъде получен чрез регистрация при съответния LLM доставчик.',
       showMoreModels: 'Преглед на модели',
       hideModels: 'Скрий модели',
-      baseUrl: 'Base-Url',
+      baseUrl: 'Base URL',
       baseUrlTip:
-        'Ако вашият API ключ е от OpenAI, просто го игнорирайте. Всеки друг междинен доставчик ще предостави този base url с API ключа.',
+        'Ако вашият API ключ е от OpenAI, просто го игнорирайте. Всеки друг междинен доставчик ще предостави този Base URL с API ключа.',
       tongyiBaseUrlTip:
         'За китайски потребители не е необходимо да попълвате или използвайте https://dashscope.aliyuncs.com/compatible-mode/v1. За международни потребители използвайте https://dashscope-intl.aliyuncs.com/compatible-mode/v1',
       siliconBaseUrlTip:
@@ -1169,7 +1174,7 @@ The above is the content you need to summarize.`,
         'LLM по подразбиране за всяка новосъздадена база от знания.',
       embeddingModel: 'Embedding',
       embeddingModelTip:
-        'Embedding модел по подразбиране за всяка новосъздадена база от знания. Ако не можете да намерите embedding модел от падащия списък, проверете дали използвате RAGFlow slim edition (която не включва embedding модели) или проверете https://ragflow.io/docs/dev/supported_models.',
+        'Embedding модел по подразбиране за всяка новосъздадена база от знания. Ако не можете да намерите embedding модел от падащия списък, проверете страницата „Доставчици на модели“.',
       img2txtModel: 'VLM',
       img2txtModelTip:
         'VLM по подразбиране за всяка новосъздадена база от знания. Описва изображение или видео.',
@@ -1191,14 +1196,14 @@ The above is the content you need to summarize.`,
       modelNameMessage: 'Моля, въведете името на модела!',
       modelType: 'Тип модел',
       modelTypeMessage: 'Моля, въведете типа на модела!',
-      addLlmBaseUrl: 'Base url',
-      baseUrlNameMessage: 'Моля, въведете вашия base url!',
+      addLlmBaseUrl: 'Base URL',
+      baseUrlNameMessage: 'Моля, въведете вашия Base URL',
       paddleocr: {
         apiUrl: 'PaddleOCR API URL',
         apiUrlPlaceholder:
           'Например: https://paddleocr-server.com/layout-parsing',
         accessToken: 'AI Studio токен за достъп',
-        accessTokenPlaceholder: 'Вашият AI Studio токен (незадължителен)',
+        accessTokenPlaceholder: 'Вашият AI Studio токен',
         algorithm: 'PaddleOCR алгоритъм',
         selectAlgorithm: 'Изберете алгоритъм',
         modelNamePlaceholder: 'Например: paddleocr-from-env-1',
@@ -1214,13 +1219,13 @@ The above is the content you need to summarize.`,
       endpointIDMessage: 'Моля, въведете Model ID на модела',
       addArkApiKey: 'VOLC ARK_API_KEY',
       ArkApiKeyMessage: 'Моля, въведете вашия ARK_API_KEY',
-      bedrockModelNameMessage: 'Моля, въведете името на модела!',
+      bedrockModelNameMessage: 'Моля, въведете името на модела',
       addBedrockEngineAK: 'ACCESS KEY',
       bedrockAKMessage: 'Моля, въведете вашия ACCESS KEY',
       addBedrockSK: 'SECRET KEY',
       bedrockSKMessage: 'Моля, въведете вашия SECRET KEY',
       bedrockRegion: 'AWS регион',
-      bedrockRegionMessage: 'Моля, изберете!',
+      bedrockRegionMessage: 'Моля, изберете',
       'us-east-2': 'US East (Ohio)',
       'us-east-1': 'US East (N. Virginia)',
       'us-west-1': 'US West (N. California)',
@@ -1258,26 +1263,26 @@ The above is the content you need to summarize.`,
       'us-gov-west-1': 'AWS GovCloud (US-West)',
       addTencentCloudSID: 'TencentCloud Secret ID',
       TencentCloudSIDMessage: 'Моля, въведете вашия Secret ID',
-      addTencentCloudSK: 'TencentCloud Secret Key',
-      TencentCloudSKMessage: 'Моля, въведете вашия Secret Key',
+      addTencentCloudSK: 'TencentCloud SECRET KEY',
+      TencentCloudSKMessage: 'Моля, въведете вашия SECRET KEY',
       SparkModelNameMessage: 'Моля, изберете Spark модел',
       addSparkAPIPassword: 'Spark APIPassword',
       SparkAPIPasswordMessage: 'Моля, въведете вашия APIPassword',
       addSparkAPPID: 'Spark APP ID',
       SparkAPPIDMessage: 'Моля, въведете вашия APP ID',
-      addSparkAPISecret: 'Spark APISecret',
-      SparkAPISecretMessage: 'Моля, въведете вашия APISecret',
+      addSparkAPISecret: 'Spark API SECRET',
+      SparkAPISecretMessage: 'Моля, въведете вашия API SECRET',
       addSparkAPIKey: 'Spark APIKey',
       SparkAPIKeyMessage: 'Моля, въведете вашия APIKey',
       yiyanModelNameMessage: 'Моля, въведете име на модел',
-      addyiyanAK: 'yiyan API KEY',
-      yiyanAKMessage: 'Моля, въведете вашия API KEY',
-      addyiyanSK: 'yiyan Secret KEY',
-      yiyanSKMessage: 'Моля, въведете вашия Secret KEY',
+      addyiyanAK: 'yiyan API Key',
+      yiyanAKMessage: 'Моля, въведете вашия API Key',
+      addyiyanSK: 'yiyan SECRET KEY',
+      yiyanSKMessage: 'Моля, въведете вашия SECRET KEY',
       FishAudioModelNameMessage:
         'Моля, дайте име на вашия модел за синтез на реч',
-      addFishAudioAK: 'Fish Audio API KEY',
-      addFishAudioAKMessage: 'Моля, въведете вашия API KEY',
+      addFishAudioAK: 'Fish Audio API Key',
+      addFishAudioAKMessage: 'Моля, въведете вашия API Key',
       addFishAudioRefID: 'FishAudio Reference ID',
       addFishAudioRefIDMessage:
         'Моля, въведете Reference ID (оставете празно за използване на модела по подразбиране).',
@@ -1345,10 +1350,11 @@ The above is the content you need to summarize.`,
         chat: 'Чат',
         embedding: 'Embedding',
         rerank: 'Rerank',
-        sequence2text: 'sequence2text',
+        sequence2text: 'ASR',
         tts: 'TTS',
         image2text: 'OCR',
         speech2text: 'ASR',
+        decision: 'Decision',
       },
       showToc: 'Покажи съдържание',
       hideToc: 'Скрий съдържание',
@@ -1509,7 +1515,7 @@ The above is the content you need to summarize.`,
       dataManipulation: 'Манипулация на данни',
       flow: 'Поток',
       dialog: 'Диалог',
-      cite: 'Цитирай',
+      cite: 'Показвай цитатите',
       citeTip: 'citeTip',
       name: 'Име',
       nameMessage: 'Моля, въведете име',
@@ -1628,7 +1634,7 @@ The above is the content you need to summarize.`,
       bing: 'Bing',
       bingDescription:
         'Компонент, който търси от https://www.bing.com/, позволявайки ви да укажете броя резултати с TopN. Изисква API ключ от microsoft.com.',
-      apiKey: 'API KEY',
+      apiKey: 'API Key',
       country: 'Държава и регион',
       language: 'Език',
       googleScholar: 'Google Scholar',
@@ -1950,9 +1956,9 @@ The above is the content you need to summarize.`,
       jsonFormatTip:
         'Горният компонент трябва да предостави JSON низ в следния формат:',
       toEmailTip: 'to_email: Имейл на получателя (Задължително)',
-      ccEmailTip: 'cc_email: Копие до (Незадължително)',
-      subjectTip: 'subject: Тема на имейла (Незадължително)',
-      contentTip: 'content: Съдържание на имейла (Незадължително)',
+      ccEmailTip: 'cc_email: Копие до',
+      subjectTip: 'subject: Тема на имейла',
+      contentTip: 'content: Съдържание на имейла',
       jsonUploadTypeErrorMessage: 'Моля, качете json файл',
       jsonUploadContentErrorMessage: 'Грешка в json файла',
       iteration: 'Итерация',
@@ -2183,7 +2189,7 @@ Task
 Extract the most important keywords/phrases of a given piece of text content.
 
 Requirements
-- Summarize the text content, and give the top 5 important keywords/phrases.
+- Summarize the text content, and give the top {{ topn }} important keywords/phrases.
 - The keywords MUST be in the same language as the given piece of text content.
 - The keywords are delimited by ENGLISH COMMA.
 - Output keywords ONLY.`,
@@ -2191,10 +2197,10 @@ Requirements
 You are a text analyzer.
 
 Task
-Propose 3 questions about a given piece of text content.
+Propose {{ topn }} questions about a given piece of text content.
 
 Requirements
-- Understand and summarize the text content, and propose the top 3 important questions.
+- Understand and summarize the text content, and propose the top {{ topn }} important questions.
 - The questions SHOULD NOT have overlapping meanings.
 - The questions SHOULD cover the main content of the text as much as possible.
 - The questions MUST be in the same language as the given piece of text content.
@@ -2311,7 +2317,7 @@ Important structured information may include: names, dates, locations, events, k
         bodyTemplate: 'Шаблон за тяло',
         basic: 'Basic',
         bearer: 'Bearer',
-        apiKey: 'Api key',
+        apiKey: 'API Key',
         queryParameters: 'Параметри на заявка',
         headerParameters: 'Параметри на заглавие',
         requestBodyParameters: 'Параметри на тялото на заявка',
@@ -2324,7 +2330,7 @@ Important structured information may include: names, dates, locations, events, k
       saveToMemory: 'Запази в паметта',
       retrievalFrom: 'Извличане от',
       tags: 'Тагове',
-      canvasCategory: 'Категория на платно',
+      agentCategory: 'Категория на платно',
       id: 'ID',
       logTitle: 'Заглавие',
     },
@@ -2509,10 +2515,10 @@ Important structured information may include: names, dates, locations, events, k
         write: 'Писане',
         share: 'Споделяне',
       },
-      serviceStatus: 'Статус на услугата',
-      userManagement: 'Управление на потребители',
-      sandboxSettings: 'Настройки на sandbox',
-      registrationWhitelist: 'Бял списък за регистрация',
+      serviceStatus: 'Услуги',
+      userManagement: 'Потребители',
+      sandboxSettings: 'Пясъчник',
+      registrationWhitelist: 'Бял списък',
       roles: 'Роли',
       monitoring: 'Мониторинг',
       back: 'Назад',
@@ -2573,7 +2579,7 @@ Important structured information may include: names, dates, locations, events, k
       importWhitelist: 'Импорт на бял списък (Excel)',
       importSelectExcelFile: 'Excel файл (.xlsx)',
       importOverwriteExistingEmails: 'Презапиши съществуващи имейли',
-      importInvalidExcelFile: 'Моля, изберете валиден Excel файл',
+      importValidExcelFile: 'Моля, изберете валиден Excel файл',
       importFileRequired: 'Моля, изберете файл за импорт',
       importFileTips:
         'Файлът трябва да съдържа една колона със заглавие <code>email</code>.',
@@ -2585,7 +2591,6 @@ Important structured information may include: names, dates, locations, events, k
       updateDate: 'Дата на актуализация',
       permission: 'Разрешение',
       agentTitle: 'Заглавие на агент',
-      canvasCategory: 'Категория на платно',
       newRole: 'Нова роля',
       addNewRole: 'Добави нова роля',
       roleName: 'Име на роля',
@@ -2601,18 +2606,14 @@ Important structured information may include: names, dates, locations, events, k
     },
     explore: {
       title: 'Стартиране',
-      canvasList: 'Списък с платна',
       sessions: 'Сесии',
       newSession: 'Нова сесия',
       newSessionLabel: 'Започнете нов разговор',
       deleteSession: 'Изтрий сесия',
-      searchCanvas: 'Търсене на платно...',
       searchSessions: 'Търсене на сесии...',
-      noCanvasSelected: 'Моля, изберете платно',
       noSessionSelected: 'Моля, изберете сесия или създайте нова',
       noSessionsFound: 'Няма намерени сесии',
       createFirstSession: 'Създайте първата си сесия',
-      noCanvasFound: 'Няма намерено платно',
       deleteSelectedConfirm:
         'Сигурни ли сте, че искате да изтриете {{count}} сесия(и)?',
       batchDeleteSessions: 'Изтрий сесии',

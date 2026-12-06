@@ -32,18 +32,21 @@ jobs:
       - name: Install pre-commit tools
         run: |
           python -m pip install PyYAML==6.0.3 ruff==0.14.14
-          npm install --prefix "$RUNNER_TEMP/lefthook" --ignore-scripts --no-audit --no-fund lefthook@1.13.6
+          npm install --prefix "$RUNNER_TEMP/lefthook" --ignore-scripts --no-audit --no-fund lefthook@2.3.1
           echo "$RUNNER_TEMP/lefthook/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Run Lefthook on changed files
         shell: bash
         env:
           PUSH_BEFORE: ${{ github.event.before }}
           FIRST_PUSHED_COMMIT: ${{ github.event.commits[0].id }}
+          UPSTREAM_RELEASE_COMMIT: db1cd5929a7885a3074547791f5ecc4d2f891739
           LEFTHOOK_CHECK_ONLY: '1'
           npm_config_ignore_scripts: 'true'
         run: |
-          changed_files=$(mktemp)
-          trap 'rm -f "$changed_files"' EXIT
+          file_lists=$(mktemp -d)
+          trap 'rm -rf "$file_lists"' EXIT
+          event_files=$file_lists/event
+          changed_files=$event_files
 
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             # Checkout uses GitHub's PR merge commit. Its first parent is the base.
@@ -61,12 +64,26 @@ jobs:
             fi
           fi
 
-          git diff --name-only -z --no-renames --diff-filter=AMT "$base" HEAD -- > "$changed_files"
+          diff_options=(--name-only -z --no-renames --diff-filter=AMT)
+          git diff "${diff_options[@]}" "$base" HEAD -- > "$event_files"
+
+          # During release adoption, check event changes that differ from the verified upstream tree.
+          # Once the base already contains that release, check the complete event diff as usual.
+          if git merge-base --is-ancestor "$UPSTREAM_RELEASE_COMMIT" HEAD &&
+             ! git merge-base --is-ancestor "$UPSTREAM_RELEASE_COMMIT" "$base"; then
+            echo "Checking fork changes against upstream release $UPSTREAM_RELEASE_COMMIT."
+            git diff "${diff_options[@]}" "$UPSTREAM_RELEASE_COMMIT" HEAD -- > "$file_lists/release"
+            LC_ALL=C sort -z "$event_files" > "$file_lists/event.sorted"
+            LC_ALL=C sort -z "$file_lists/release" > "$file_lists/release.sorted"
+            changed_files=$file_lists/fork
+            LC_ALL=C comm -z -12 "$file_lists/event.sorted" "$file_lists/release.sorted" > "$changed_files"
+          fi
           if [[ ! -s "$changed_files" ]]; then
             echo 'No changed files remain in the checkout.'
             exit 0
           fi
           LEFTHOOK_CHANGED_FILES="$changed_files" lefthook run pre-commit --files-from-stdin --no-auto-install --no-stage-fixed < "$changed_files"
+          lefthook run web-checks --files-from-stdin --no-auto-install --no-stage-fixed < "$changed_files"
           git diff --exit-code HEAD --
       - name: Validate the development scaffold
         shell: pwsh

@@ -17,7 +17,10 @@
 package handler
 
 import (
+	"errors"
+	"io"
 	"net/http"
+	"ragflow/internal/common"
 	"ragflow/internal/dao"
 	"ragflow/internal/entity"
 
@@ -27,170 +30,101 @@ import (
 )
 
 func (h *SystemHandler) ListAPIKeys(c *gin.Context) {
-	// Get current user from context
-	user, exists := c.Get("user")
-	if !exists {
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"code":    401,
-			"message": "Unauthorized",
-		})
+	ctx := c.Request.Context()
+	code, err := currentAPIKeyOwner(c)
+	if err != nil {
+		respondAPIKeyContextError(c, code, err)
 		return
 	}
-
-	userModel, ok := user.(*entity.User)
-	if !ok {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"code":    500,
-			"message": "Invalid user data",
-		})
-		return
-	}
-
-	// Get user's tenant with owner role
-	userTenantDAO := dao.NewUserTenantDAO()
-	tenants, err := userTenantDAO.GetByUserIDAndRole(userModel.ID, "owner")
-	if err != nil || len(tenants) == 0 {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"code":    400,
-			"message": "Tenant not found",
-		})
-		return
-	}
-
-	tenantID := tenants[0].TenantID
 
 	// Get keys for the tenant
-	keys, err := h.systemService.ListAPIKeys(tenantID)
+	keys, err := h.systemService.ListAPIKeys(ctx)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"code":    500,
-			"message": "Failed to list keys",
-		})
+		common.Respond(c, http.StatusInternalServerError, 500, nil, "Failed to list keys")
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"code":    0,
-		"message": "success",
-		"data":    keys,
-	})
+	common.RespondSuccessList(c, keys, "success")
 }
 
 func (h *SystemHandler) CreateKey(c *gin.Context) {
-	// Get current user from context
-	user, exists := c.Get("user")
-	if !exists {
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"code":    401,
-			"message": "Unauthorized",
-		})
+	ctx := c.Request.Context()
+	code, err := currentAPIKeyOwner(c)
+	if err != nil {
+		respondAPIKeyContextError(c, code, err)
 		return
 	}
 
-	userModel, ok := user.(*entity.User)
-	if !ok {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"code":    500,
-			"message": "Invalid user data",
-		})
-		return
-	}
-
-	// Get user's tenant with owner role
-	userTenantDAO := dao.NewUserTenantDAO()
-	tenants, err := userTenantDAO.GetByUserIDAndRole(userModel.ID, "owner")
-	if err != nil || len(tenants) == 0 {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"code":    400,
-			"message": "Tenant not found",
-		})
-		return
-	}
-
-	tenantID := tenants[0].TenantID
-
-	// Parse request
+	// Parse request. An empty body is valid (all fields are optional);
+	// ShouldBind reports io.EOF for it.
 	var req service.CreateAPIKeyRequest
-	if err := c.ShouldBind(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"code":    400,
-			"message": "Invalid request",
-		})
+	if err = c.ShouldBind(&req); err != nil && !errors.Is(err, io.EOF) {
+		common.Respond(c, http.StatusBadRequest, 400, nil, "Invalid request")
 		return
 	}
 
 	// Create key
-	key, err := h.systemService.CreateAPIKey(tenantID, &req)
+	key, err := h.systemService.CreateAPIKey(ctx, &req)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"code":    500,
-			"message": "Failed to create key",
-		})
+		common.Respond(c, http.StatusInternalServerError, 500, nil, "Failed to create key")
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"code":    0,
-		"message": "success",
-		"data":    key,
-	})
+	common.RespondSuccess(c, key, "success")
 }
 
 func (h *SystemHandler) DeleteKey(c *gin.Context) {
-	// Get current user from context
-	user, exists := c.Get("user")
-	if !exists {
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"code":    401,
-			"message": "Unauthorized",
-		})
+	ctx := c.Request.Context()
+	code, err := currentAPIKeyOwner(c)
+	if err != nil {
+		respondAPIKeyContextError(c, code, err)
 		return
 	}
-
-	userModel, ok := user.(*entity.User)
-	if !ok {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"code":    500,
-			"message": "Invalid user data",
-		})
-		return
-	}
-
-	// Get user's tenant with owner role
-	userTenantDAO := dao.NewUserTenantDAO()
-	tenants, err := userTenantDAO.GetByUserIDAndRole(userModel.ID, "owner")
-	if err != nil || len(tenants) == 0 {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"code":    400,
-			"message": "Tenant not found",
-		})
-		return
-	}
-
-	tenantID := tenants[0].TenantID
 
 	// Get key from path parameter
 	key := c.Param("key")
 	if key == "" {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"code":    400,
-			"message": "Key is required",
-		})
+		common.Respond(c, http.StatusBadRequest, 400, nil, "Key is required")
 		return
 	}
 
 	// Delete key
-	if err = h.systemService.DeleteAPIKey(tenantID, key); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"code":    500,
-			"message": "Failed to delete key",
-		})
+	if err = h.systemService.DeleteAPIKey(ctx, key); err != nil {
+		common.Respond(c, http.StatusInternalServerError, 500, nil, "Failed to delete key")
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"code":    0,
-		"message": "success",
-		"data":    true,
-	})
+	common.RespondSuccess(c, nil, "success")
+}
+
+func currentAPIKeyOwner(c *gin.Context) (common.ErrorCode, error) {
+	userValue, exists := c.Get("user")
+	if !exists {
+		return common.CodeUnauthorized, errors.New("Unauthorized")
+	}
+	user, ok := userValue.(*entity.User)
+	if !ok {
+		return common.CodeServerError, errors.New("Invalid user data")
+	}
+
+	tenantID := c.GetString("tenant_id")
+	if tenantID == "" {
+		// Community Edition keeps the single-tenant user ID as its scope.
+		tenantID = user.ID
+	}
+	membership, err := dao.NewUserTenantDAO().FilterByUserIDAndTenantID(c.Request.Context(), dao.DB, user.ID, tenantID)
+	if err != nil || membership.Role != "owner" {
+		return common.CodeForbidden, errors.New("Only the tenant owner can manage API keys")
+	}
+	return common.CodeSuccess, nil
+}
+
+func respondAPIKeyContextError(c *gin.Context, code common.ErrorCode, err error) {
+	status := http.StatusForbidden
+	if code == common.CodeUnauthorized {
+		status = http.StatusUnauthorized
+	} else if code == common.CodeServerError {
+		status = http.StatusInternalServerError
+	}
+	common.Respond(c, status, code, nil, err.Error())
 }

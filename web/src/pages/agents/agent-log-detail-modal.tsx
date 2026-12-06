@@ -3,26 +3,20 @@ import { Modal } from '@/components/ui/modal/modal';
 import { useFetchAgent } from '@/hooks/use-agent-request';
 import { useFetchUserInfo } from '@/hooks/use-user-setting-request';
 import { IAgentLogMessage } from '@/interfaces/database/agent';
-import {
-  IMessage,
-  IReferenceObject,
-  Message,
-} from '@/interfaces/database/chat';
-import { buildMessageUuidWithRole } from '@/utils/chat';
+import { IMessage, Message } from '@/interfaces/database/chat';
+import { buildMessageUuidWithRole, buildReferenceObject } from '@/utils/chat';
 import React, { useMemo } from 'react';
 
 interface CustomModalProps {
   isOpen: boolean;
   onClose: () => void;
   message: IAgentLogMessage[];
-  reference: IReferenceObject;
 }
 
 export const AgentLogDetailModal: React.FC<CustomModalProps> = ({
   isOpen,
   onClose,
   message: derivedMessages,
-  reference,
 }) => {
   const { data: userInfo } = useFetchUserInfo();
   const { data: canvasInfo } = useFetchAgent();
@@ -70,7 +64,7 @@ export const AgentLogDetailModal: React.FC<CustomModalProps> = ({
                 avatar={userInfo.avatar}
                 avatarDialog={canvasInfo.avatar}
                 item={message as IMessage}
-                reference={reference}
+                reference={buildReferenceObject(message.reference)}
                 index={i}
                 showLikeButton={false}
                 showLog={false}

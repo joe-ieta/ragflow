@@ -34,6 +34,7 @@
 package handler
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -55,14 +56,9 @@ const canvasNoAccessMessage = "Make sure you have permission to access the agent
 
 // UploadAgentFile POST /api/v1/agents/:canvas_id/upload
 func (h *AgentHandler) UploadAgentFile(c *gin.Context) {
-	user, code, msg := GetUser(c)
-	if code != common.CodeSuccess {
-		jsonError(c, code, msg)
-		return
-	}
 	canvasID := c.Param("canvas_id")
 	if canvasID == "" {
-		jsonError(c, common.CodeArgumentError, "`canvas_id` is required.")
+		common.RespondError(c, common.CodeArgumentError, "`canvas_id` is required.")
 		return
 	}
 
@@ -72,12 +68,12 @@ func (h *AgentHandler) UploadAgentFile(c *gin.Context) {
 	// IDOR mitigation; the user-visible envelope uses OPERATING_ERROR
 	// (103) with the python permission message so existing clients can
 	// still pattern-match the text.
-	if _, err := h.loader.LoadCanvasByID(c.Request.Context(), user.ID, canvasID); err != nil {
-		if err == dao.ErrUserCanvasNotFound {
-			jsonError(c, common.CodeOperatingError, canvasNoAccessMessage)
+	if _, err := h.loader.LoadCanvasByID(c.Request.Context(), canvasID); err != nil {
+		if errors.Is(err, dao.ErrUserCanvasNotFound) {
+			common.RespondError(c, common.CodeOperatingError, canvasNoAccessMessage)
 			return
 		}
-		jsonError(c, common.CodeServerError, err.Error())
+		common.RespondError(c, common.CodeServerError, err.Error())
 		return
 	}
 
@@ -86,11 +82,11 @@ func (h *AgentHandler) UploadAgentFile(c *gin.Context) {
 	// into memory by ParseMultipartForm before any size check fires.
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, uploadMaxBytes)
 	if cl := c.Request.ContentLength; cl > uploadMaxBytes {
-		jsonError(c, common.CodeArgumentError, "request body too large.")
+		common.RespondError(c, common.CodeArgumentError, "request body too large.")
 		return
 	}
 	if err := c.Request.ParseMultipartForm(uploadMaxBytes); err != nil {
-		jsonError(c, common.CodeArgumentError, "invalid multipart form: "+err.Error())
+		common.RespondError(c, common.CodeArgumentError, "invalid multipart form: "+err.Error())
 		return
 	}
 	defer func() {
@@ -100,7 +96,7 @@ func (h *AgentHandler) UploadAgentFile(c *gin.Context) {
 	}()
 	form := c.Request.MultipartForm
 	if form == nil {
-		jsonError(c, common.CodeArgumentError, "missing multipart form.")
+		common.RespondError(c, common.CodeArgumentError, "missing multipart form.")
 		return
 	}
 	files := form.File["file"]
@@ -112,28 +108,25 @@ func (h *AgentHandler) UploadAgentFile(c *gin.Context) {
 	// into the normal UploadInfos path. We replicate that with a
 	// guard that dispatches to UploadFromURL only when both
 	// conditions are met.
+	ctx := c.Request.Context()
 	if url := c.Query("url"); url != "" && len(files) == 1 {
-		uploaded, err := h.fileService.UploadFromURL(user.ID, url)
+		uploaded, err := h.fileService.UploadFromURL(ctx, url)
 		if err != nil {
-			jsonError(c, common.CodeServerError, err.Error())
+			common.RespondError(c, common.CodeServerError, err.Error())
 			return
 		}
-		c.JSON(200, gin.H{
-			"code":    common.CodeSuccess,
-			"data":    uploaded,
-			"message": "success",
-		})
+		common.RespondSuccess(c, uploaded, "success")
 		return
 	}
 
 	if len(files) == 0 {
-		jsonError(c, common.CodeArgumentError, "`file` field is required.")
+		common.RespondError(c, common.CodeArgumentError, "`file` field is required.")
 		return
 	}
 
-	results, err := h.fileService.UploadInfos(user.ID, files)
+	results, err := h.fileService.UploadInfos(ctx, files)
 	if err != nil {
-		jsonError(c, common.CodeServerError, err.Error())
+		common.RespondError(c, common.CodeServerError, err.Error())
 		return
 	}
 
@@ -144,9 +137,5 @@ func (h *AgentHandler) UploadAgentFile(c *gin.Context) {
 	} else {
 		payload = results
 	}
-	c.JSON(200, gin.H{
-		"code":    common.CodeSuccess,
-		"data":    payload,
-		"message": "success",
-	})
+	common.RespondSuccess(c, payload, "success")
 }

@@ -56,7 +56,7 @@ export default {
       submit: 'Отправить',
       clear: 'Очистить',
       embedIntoSite: 'Встроить на веб-страницу',
-      openInNewTab: 'Чат в новой вкладке',
+      openInNewTab: 'Открыть в новой вкладке',
       previousPage: 'Назад',
       nextPage: 'Вперед',
       add: 'Добавить',
@@ -210,6 +210,8 @@ export default {
       parserRequired: 'Необходимо указать метод чанкирования',
     },
     knowledgeDetails: {
+      reselectParserAfterUploadHint:
+        'Продолжите загрузку, и система автоматически переключит эти файлы на поддерживаемую встроенную конфигурацию анализа.',
       metadata: {
         fields: 'поля',
         selectFiles: 'Выбрано файлов: {{count}}',
@@ -329,7 +331,7 @@ export default {
       webCrawl: 'Поисковый робот',
       chunkNumber: 'Количество чанков',
       uploadDate: 'Дата загрузки',
-      chunkMethod: 'Метод чанкинга',
+      parsingMode: 'Режим парсинга',
       enabled: 'Включено',
       disabled: 'Выключено',
       action: 'Действие',
@@ -347,13 +349,13 @@ export default {
         'Проведите тест извлечения, чтобы проверить, может ли RAGFlow восстановить целевой контент для LLM. Если вы изменили настройки по умолчанию, такие как вес ключевого слова или порог схожести, для достижения оптимальных результатов, имейте в виду, что эти изменения не будут сохранены автоматически. Вы должны применить их в настройках вашего чат-ассистента или в настройках компонента Retrieval агента.',
       similarityThreshold: 'Порог схожести',
       similarityThresholdTip:
-        'RAGFlow использует либо комбинацию взвешенной схожести по ключевым словам и взвешенного косинусного сходства векторов, либо комбинацию взвешенной схожести по ключевым словам и взвешенного reranking-счета при извлечении. Этот параметр устанавливает порог для схожести между пользовательским запросом и чанками. Любой чанк с оценкой схожести ниже этого порога будет исключен из результатов. По умолчанию порог установлен на 0.2. Это означает, что будут извлекаться только чанки с комбинированной оценкой схожести 20 или выше.',
+        'При извлечении RAGFlow использует либо комбинацию взвешенного сходства по ключевым словам и взвешенного косинусного сходства векторов, либо, если выбрана модель реранжирования, комбинацию взвешенного сходства по ключевым словам и взвешенной оценки реранжирования. Этот параметр задает порог сходства между пользовательским запросом и чанками. Любой чанк с оценкой сходства ниже этого порога будет исключен из результатов. По умолчанию порог установлен на 20. Это означает, что будут извлекаться только чанки с оценкой гибридного сходства 20 или выше. Если вес векторного сходства установлен на 0, этот порог не применяется.',
       vectorSimilarityWeight: 'Вес векторной схожести',
       vectorSimilarityWeightTip:
-        'Это устанавливает вес векторной схожести в комбинированной оценке схожести, используемой либо с косинусным сходством векторов, либо с reranking-счетом. Сумма двух весов должна быть равна 1.0.',
+        'Задает вес векторного сходства в комбинированной оценке сходства, используемый либо с косинусным сходством векторов, либо с оценкой реранжирования. Сумма двух весов должна быть равна 1.0.',
       keywordSimilarityWeight: 'Вес схожести по ключевым словам',
       keywordSimilarityWeightTip:
-        'Это устанавливает вес схожести по ключевым словам в комбинированной оценке схожести, используемой либо с косинусным сходством векторов, либо с reranking-счетом. Сумма двух весов должна быть равна 1.0.',
+        'Задает вес сходства по ключевым словам в комбинированной оценке сходства. Сумма весов векторного сходства и сходства по ключевым словам должна быть равна 1.0.',
       testText: 'Тестовый текст',
       testTextPlaceholder: 'Введите ваш вопрос здесь!',
       testingLabel: 'Запустить',
@@ -370,6 +372,7 @@ export default {
       runningStatus2: 'ОТМЕНЕНО',
       runningStatus3: 'УСПЕХ',
       runningStatus4: 'НЕУДАЧА',
+      runningStatusQueued: 'В очереди',
       pageRanges: 'Диапазон страниц',
       pageRangesTip:
         'Диапазон страниц для парсинга; страницы вне этого диапазона обрабатываться не будут.',
@@ -398,7 +401,7 @@ export default {
       close: 'Закрыть',
       rerankModel: 'Rerank модель',
       rerankPlaceholder: 'Пожалуйста, выберите',
-      rerankTip: `Опционально. Если оставить пустым, RAGFlow будет использовать комбинацию взвешенной схожести по ключевым словам и взвешенного косинусного сходства векторов; если выбрана rerank модель, взвешенный reranking счет заменит взвешенное косинусное сходство векторов. Имейте в виду, что использование rerank модели значительно увеличит время отклика системы. Если вы хотите использовать rerank модель, убедитесь, что вы используете SaaS reranker; если вы предпочитаете локально развернутую rerank модель, убедитесь, что вы запускаете RAGFlow с помощью docker-compose-gpu.yml.`,
+      rerankTip: `Опционально. Если оставить пустым, RAGFlow будет использовать комбинацию взвешенной схожести по ключевым словам и взвешенного косинусного сходства векторов; если выбрана rerank модель, взвешенный reranking счет заменит взвешенное косинусное сходство векторов. Имейте в виду, что использование rerank модели значительно увеличит время отклика системы.`,
       topK: 'Топ-K',
       topKTip: `Используется вместе с Rerank моделью, эта настройка определяет количество текстовых чанков, которые будут отправлены в указанную rerank модель.`,
       delimiter: `Разделитель текста`,
@@ -410,11 +413,11 @@ export default {
         'Разделитель может состоять из одного или нескольких специальных символов. Если это несколько символов, убедитесь, что они заключены в обратные кавычки (``). Например, если вы настроите разделители так: \\n`##`;, то ваш текст будет разделен по переводам строк, двойным символам решетки (##) и точкам с запятой.',
 
       html4excel: 'Excel в HTML',
-      html4excelTip: `Используется с методом чанкинга General. Когда отключено, электронные таблицы (XLSX или XLS (Excel 97-2003)) в базе знаний будут разобраны в пары ключ-значение. Когда включено, они будут разобраны в HTML таблицы, разделяя каждые 12 строк, если исходная таблица имеет более 12 строк. Подробности см. на https://ragflow.io/docs/dev/enable_excel2html.`,
+      html4excelTip: `Используется с методом чанкинга General. Когда отключено, электронные таблицы (XLSX или XLS (Excel 97-2003)) в базе знаний будут разобраны в пары ключ-значение. Когда включено, они будут разобраны в HTML таблицы, разделяя каждые 12 строк, если исходная таблица имеет более 12 строк. Подробности см. на https://ragflow.io/docs/dataset_configuration#other-format-processing-configuration.`,
       autoKeywords: 'Авто-ключевые слова',
-      autoKeywordsTip: `Автоматически извлекает N ключевых слов для каждого чанка, чтобы повысить их рейтинг для запросов, содержащих эти ключевые слова. Имейте в виду, что дополнительные токены будут потребляться чат-моделью, указанной в 'Системных настройках модели'. Вы можете проверить или обновить добавленные ключевые слова для чанка из списка чанков. Подробности см. на https://ragflow.io/docs/dev/autokeyword_autoquestion.`,
+      autoKeywordsTip: `Автоматически извлекает N ключевых слов для каждого чанка, чтобы повысить их рейтинг для запросов, содержащих эти ключевые слова. Имейте в виду, что дополнительные токены будут потребляться чат-моделью, указанной в 'Системных настройках модели'. Вы можете проверить или обновить добавленные ключевые слова для чанка из списка чанков. Подробности см. на https://ragflow.io/docs/dataset_configuration#content-enhancement-configuration.`,
       autoQuestions: 'Авто-вопросы',
-      autoQuestionsTip: `Автоматически извлекает N вопросов для каждого чанка, чтобы повысить их рейтинг для запросов, содержащих эти вопросы. Вы можете проверить или обновить добавленные вопросы для чанка из списка чанков. Эта функция не нарушит процесс чанкинга в случае ошибки, за исключением того, что может добавить пустой результат в исходный чанк. Имейте в виду, что дополнительные токены будут потребляться LLM, указанной в 'Системных настройках модели'. Подробности см. на https://ragflow.io/docs/dev/autokeyword_autoquestion.`,
+      autoQuestionsTip: `Автоматически извлекает N вопросов для каждого чанка, чтобы повысить их рейтинг для запросов, содержащих эти вопросы. Вы можете проверить или обновить добавленные вопросы для чанка из списка чанков. Эта функция не нарушит процесс чанкинга в случае ошибки, за исключением того, что может добавить пустой результат в исходный чанк. Имейте в виду, что дополнительные токены будут потребляться LLM, указанной в 'Системных настройках модели'. Подробности см. на https://ragflow.io/docs/dataset_configuration#content-enhancement-configuration.`,
       redo: 'Вы хотите очистить существующие {{chunkNum}} чанков?',
       setMetaData: 'Установить Метаданные',
       pleaseInputJson: 'Пожалуйста, введите JSON',
@@ -444,12 +447,13 @@ export default {
       reRankModelWaring: 'Rerank модель очень требовательна ко времени.',
     },
     knowledgeConfiguration: {
+      builtInSuffix: ' (built in)',
       randomSeedTip:
         'Seed — начальное значение псевдослучайного алгоритма для воспроизводимости результата при повторных запусках.',
       datasetDescription: 'Опишите ваш датасет',
       overlappedPercentTip: 'Процент перекрытия между соседними чанками',
       globalIndexModelTip:
-        'Используется для графа знаний, RAPTOR, авто-метаданных, авто-ключевых слов и авто-вопросов. Качество модели влияет на качество генерации.',
+        'Используется для авто-метаданных, авто-ключевых слов и авто-вопросов. Качество модели влияет на качество генерации.',
       globalIndexModel: 'Индексирующая модель',
       settings: 'Настройки',
       autoMetadataTip: `Автоматическая генерация метаданных. Применяется к новым файлам во время парсинга. Существующие файлы требуют повторного разбора для обновления (фрагменты остаются сохраненными). Имейте в виду, что дополнительные токены будут использоваться моделью индексации, указанной в разделе "Конфигурация".`,
@@ -472,8 +476,8 @@ export default {
       paddleocrApiUrlPlaceholder:
         'Например: https://paddleocr-server.com/layout-parsing',
       paddleocrAccessToken: 'Токен доступа AI Studio',
-      paddleocrAccessTokenTip: 'Токен доступа к API PaddleOCR (необязательно)',
-      paddleocrAccessTokenPlaceholder: 'Ваш токен AI Studio (необязательно)',
+      paddleocrAccessTokenTip: 'Токен доступа к API PaddleOCR',
+      paddleocrAccessTokenPlaceholder: 'Ваш токен AI Studio',
       paddleocrAlgorithm: 'Алгоритм PaddleOCR',
       paddleocrAlgorithmTip: 'Алгоритм, используемый для обработки PaddleOCR',
       paddleocrSelectAlgorithm: 'Выбрать алгоритм',
@@ -493,9 +497,6 @@ export default {
       linkSourceSetTip:
         'Управление связью источника данных с этим набором данных',
       linkDataSource: 'Связать источник данных',
-      tocExtraction: 'Улучшение оглавлением',
-      tocExtractionTip:
-        'Для существующих чанков генерируется иерархическое оглавление (одна директория на файл). При запросах, когда активировано улучшение по оглавлению, система использует большую модель, чтобы определить релевантные пункты оглавления вопросу пользователя и выделить нужные чанки.',
       deleteGenerateModalContent: `
         <p>Удаление сгенерированных результатов <strong class='text-text-primary'>{{type}}</strong>
         удалит все производные сущности и отношения из этого набора данных.
@@ -521,7 +522,7 @@ export default {
       dataFlowPlaceholder: 'Пожалуйста, выберите пайплайн.',
       buildItFromScratch: 'Построить с нуля',
       dataFlow: 'Пайплайн',
-      parseType: 'Тип парсинга',
+      parsingMode: 'Режим парсинга',
       manualSetup: 'Выбрать пайплайн',
       builtIn: 'Встроенный',
       titleDescription:
@@ -543,8 +544,6 @@ export default {
         'Если установлено значение «Команда», все члены команды смогут управлять базой знаний.',
       chunkTokenNumberTip:
         'Это своего рода устанавливает порог токенов для создания чанка. Сегмент с меньшим количеством токенов, чем этот порог, будет объединен со следующими сегментами до тех пор, пока количество токенов не превысит порог, после чего будет создан чанк. Новый чанк не создается, если не встречен разделитель, даже если порог превышен.',
-      chunkMethod: 'Метод чанкинга',
-      chunkMethodTip: 'Смотрите подсказки справа.',
       upload: 'Загрузить',
       english: 'Английский',
       chinese: 'Китайский',
@@ -578,6 +577,12 @@ export default {
       dialogueExamplesTitle: 'просмотр',
       methodEmpty:
         'Здесь будет отображено визуальное объяснение категорий базы знаний',
+      audio: `<p>Поддерживаемые форматы файлов: <b>WAV, MP3, AAC, FLAC, OGG</b> и другие распространённые аудиоформаты.</p>
+<p>Этот метод транскрибирует аудиофайлы в текст с помощью модели преобразования речи в текст.</p>`,
+      email: `<p>Поддерживаемые форматы файлов: <b>EML</b> и <b>MSG</b>.</p>
+<p>Этот метод разбирает файлы электронной почты, извлекая поля заголовков (такие как От, Кому, Копия, Тема и Дата), тело письма и вложения.</p>`,
+      knowledgeCompiler: `<p>Этот конвейер разбирает файлы и разбивает их на чанки, а затем компилирует чанки в структурированные единицы знаний (граф знаний, вики, RAPTOR, интеллект-карту или навигацию по набору данных) с помощью компонента Knowledge Compiler.</p>
+<p>Скомпилированные единицы знаний выдаются в виде чанков, объединённых в поток чанков, что идеально подходит для построения извлекаемого слоя знаний поверх разбитых документов.</p>`,
       book: `<p>Поддерживаемые форматы файлов: <b>DOCX</b>, <b>PDF</b>, <b>TXT</b>.</p><p>
       Для каждой книги в PDF, пожалуйста, установите <i>диапазон страниц</i>, чтобы удалить нежелательную информацию и сократить время анализа.</p>`,
       laws: `<p>Поддерживаемые форматы файлов: <b>DOCX</b>, <b>PDF</b>, <b>TXT</b>.</p><p>
@@ -669,7 +674,7 @@ export default {
 `,
       useRaptor: 'RAPTOR',
       useRaptorTip:
-        'RAPTOR можно использовать для многошаговых вопросно-ответных задач. Перейдите на страницу Файлы, нажмите Сгенерировать > RAPTOR. Подробности: https://ragflow.io/docs/dev/enable_raptor',
+        'RAPTOR можно использовать для многошаговых вопросно-ответных задач. Перейдите на страницу Файлы, нажмите Сгенерировать > RAPTOR. Подробности: https://ragflow.io/docs/knowledge_compilation/built_in_templates_and_dedicated_configuration#tree',
       prompt: 'Промпт',
       promptTip:
         'Используйте системный промпт, чтобы описать задачу для LLM, указать, как она должна отвечать, и очертить другие требования. Системный промпт часто используется вместе с ключами (переменными). Используйте `/` или кнопку (x), чтобы показать ключи.',
@@ -693,7 +698,7 @@ export default {
       entityTypes: 'Типы сущностей',
       vietnamese: 'Вьетнамский',
       pageRank: 'Page rank',
-      pageRankTip: `Вы можете назначить более высокий балл PageRank определённым базам знаний при извлечении. Соответствующий балл добавляется к комбинированным оценкам схожести извлечённых чанков, повышая их рейтинг. Подробности: https://ragflow.io/docs/dev/set_page_rank`,
+      pageRankTip: `Вы можете назначить более высокий балл PageRank определённым базам знаний при извлечении. Соответствующий балл добавляется к комбинированным оценкам схожести извлечённых чанков, повышая их рейтинг. Подробности: https://ragflow.io/docs/dataset_configuration#basic-information`,
       tagName: 'Тег',
       frequency: 'Частота',
       searchTags: 'Поиск тегов',
@@ -701,7 +706,7 @@ export default {
       tagTable: 'Таблица',
       tagSet: 'Наборы тегов',
       tagSetTip: `
-     <p> Выберите одну или несколько баз тегов для автоматического тегирования чанков. Подробности: https://ragflow.io/docs/dev/use_tag_sets</p>
+     <p> Выберите одну или несколько баз тегов для автоматического тегирования чанков. Подробности: https://ragflow.io/docs/dataset_configuration#basic-information</p>
 <p>Пользовательский запрос также будет автоматически тегирован.</p>
 Авто-тегирование улучшает извлечение, добавляя ещё один уровень предметных знаний.
 <p>Разница между авто-тегом и авто-ключевым словом:</p>
@@ -716,7 +721,7 @@ export default {
       addTag: 'Добавить тег',
       useGraphRag: 'Граф знаний',
       useGraphRagTip:
-        'Строит граф знаний поверх чанков файлов текущей базы знаний для многошагового Q&A с вложенной логикой. Подробности: https://ragflow.io/docs/dev/construct_knowledge_graph',
+        'Строит граф знаний поверх чанков файлов текущей базы знаний для многошагового Q&A с вложенной логикой. Подробности: https://ragflow.io/docs/knowledge_compilation/built_in_templates_and_dedicated_configuration#graph',
       graphRagMethod: 'Метод',
       graphRagMethodTip: `
       Light: (по умолчанию) Промпты github.com/HKUDS/LightRAG для извлечения сущностей и связей. Меньше токенов, памяти и вычислений.</br>
@@ -828,7 +833,7 @@ export default {
       topN: 'Топ N',
       topNTip: `Не все чанки с оценкой схожести выше 'порога схожести' будут отправлены в LLM. Это выбирает 'Топ N' чанков из извлеченных.`,
       variable: 'Переменная',
-      variableTip: `Используется вместе с API управления чат-ассистентами RAGFlow, переменные помогают строить гибкие стратегии системных промптов. {knowledge} — зарезервированная переменная для чанков из указанных баз знаний; все переменные в фигурных скобках {} в «Системном промпте». Подробнее: https://ragflow.io/docs/dev/set_chat_variables`,
+      variableTip: `Используется вместе с API управления чат-ассистентами RAGFlow, переменные помогают строить гибкие стратегии системных промптов. {knowledge} — зарезервированная переменная для чанков из указанных баз знаний; все переменные в фигурных скобках {} в «Системном промпте». Подробнее: https://ragflow.io/docs/chat_configuration#system-prompt`,
       add: 'Добавить',
       key: 'Ключ',
       optional: 'Опционально',
@@ -881,7 +886,7 @@ export default {
       preview: 'Предпросмотр',
       embedded: 'Встроенный',
       serviceApiEndpoint: 'Конечная точка сервисного API',
-      apiKey: 'API KEY',
+      apiKey: 'API Key',
       apiReference: 'Документация API',
       dateRange: 'Диапазон дат:',
       backendServiceApi: 'API Сервер',
@@ -889,6 +894,9 @@ export default {
       created: 'Создано',
       action: 'Действие',
       embedModalTitle: 'Встроить на веб-страницу',
+      embedUserIdPlaceholder: 'например: user-001',
+      embedUserIdTooltip:
+        'Строка (до 255 символов), идентифицирующая конечного пользователя встроенной страницы. Она добавляется в URL встраивания как параметр userId.',
       published: 'Опубликовано',
       publishedTooltip:
         'Использовать опубликованную версию для встраивания. В URL будет release=true.',
@@ -940,7 +948,7 @@ export default {
       tavilyApiKeyTip:
         'Если здесь правильно установлен API ключ, для дополнения извлечения из базы знаний будут использоваться веб-поиски на основе Tavily.',
       tavilyApiKeyMessage: 'Введите Tavily API Key',
-      tavilyApiKeyHelp: 'Как его получить?',
+      webSearchApiKeyHelp: 'Как его получить?',
       crossLanguage: 'Кросс-языковой поиск',
       crossLanguagePlaceholder: 'Выберите значение',
       crossLanguageTip: `Выберите один или несколько языков для кросс-языкового поиска. Если не выбрано — поиск по исходному запросу.`,
@@ -959,8 +967,6 @@ export default {
       },
       cancel: 'Отмена',
       chatSetting: 'Настройки чата',
-      tocEnhance: 'Улучшение оглавлением',
-      tocEnhanceTip: ` Во время парсинга документа была сгенерирована информация оглавления (см. опцию 'Включить извлечение оглавления' в методе General). Это позволяет большой модели возвращать элементы оглавления, релевантные запросу пользователя, тем самым используя эти элементы для извлечения связанных чанков и применения весов к этим чанкам в процессе сортировки. Этот подход получен из имитации поведенческой логики того, как люди ищут знания в книгах.`,
       deleteSelectedConfirm: 'Удалить выбранные сеансы ({{count}})?',
       showChunkMetadata: 'Показать метаданные чанка',
       showChunkMetadataTip:
@@ -975,12 +981,12 @@ export default {
       keyInvalid: 'Ваш API ключ недействителен.',
       deleteModel: 'Удалить модель',
       bedrockCredentialsHint:
-        'Подсказка: оставьте Access Key / Secret Key пустыми для аутентификации AWS IAM.',
-      awsAuthModeAccessKeySecret: 'Ключ доступа (Access Key)',
+        'Подсказка: оставьте ACCESS KEY / SECRET KEY пустыми для аутентификации AWS IAM.',
+      awsAuthModeAccessKeySecret: 'Ключ доступа (ACCESS KEY)',
       awsAuthModeIamRole: 'Роль IAM',
       awsAuthModeAssumeRole: 'Assume role',
-      awsAccessKeyId: 'AWS Access Key ID',
-      awsSecretAccessKey: 'AWS Secret Access Key',
+      awsAccessKeyId: 'AWS ACCESS KEY ID',
+      awsSecretAccessKey: 'AWS SECRET ACCESS KEY',
       awsRoleArn: 'AWS Role ARN',
       awsRoleArnMessage: 'Введите AWS Role ARN',
       awsAssumeRoleTip:
@@ -1060,6 +1066,10 @@ export default {
         'Загрузите OAuth JSON, сгенерированный в Google Console. Если он содержит только учетные данные клиента, выполните одноразовое подтверждение в браузере, чтобы получить долгоживущие токены обновления.',
       dropboxDescription:
         'Подключите ваш Dropbox для синхронизации файлов и папок из выбранного аккаунта.',
+      sitemapDescription:
+        'Подключите публичный sitemap.xml, чтобы синхронизировать перечисленные веб-страницы и PDF-документы с базой знаний.',
+      azure_devopsDescription:
+        "Подключите Azure DevOps для синхронизации файлов репозитория и pull request'ов.",
       bitbucketDescription:
         'Подключите Bitbucket для синхронизации содержимого PR.',
       bitbucketTopWorkspaceTip:
@@ -1251,13 +1261,13 @@ export default {
       addedModels: 'Добавленные модели',
       modelsToBeAdded: 'Модели для добавления',
       addTheModel: 'Добавить',
-      apiKey: 'API-Ключ',
+      apiKey: 'API Key',
       apiKeyMessage: 'Пожалуйста, введите API ключ',
       apiKeyTip:
         'API ключ можно получить, зарегистрировавшись у соответствующего поставщика LLM.',
       showMoreModels: 'Показать модели',
       hideModels: 'Скрыть модели',
-      baseUrl: 'Базовый-Url',
+      baseUrl: 'Base URL',
       baseUrlTip:
         'Если ваш API ключ от OpenAI, просто проигнорируйте это. Любые другие промежуточные провайдеры дадут этот базовый url вместе с API ключом.',
       tongyiBaseUrlTip:
@@ -1276,18 +1286,18 @@ export default {
       chatModelTip: 'LLM по умолчанию для каждой новой созданной базы знаний.',
       embeddingModel: 'Эмбеддинг',
       embeddingModelTip:
-        'Модель эмбеддингов по умолчанию для каждой новой созданной базы знаний. Если вы не можете найти модель эмбеддингов в выпадающем списке, проверьте, используете ли вы облегченную версию RAGFlow (которая не включает модели эмбеддингов) или проверьте https://ragflow.io/docs/dev/supported_models, чтобы узнать, поддерживает ли ваш провайдер моделей эту модель.',
+        'Модель эмбеддингов по умолчанию для каждой новой созданной базы знаний. Если вы не можете найти модель эмбеддингов в выпадающем списке, проверьте, используете ли вы облегченную версию RAGFlow (которая не включает модели эмбеддингов) или проверьте страницу «Поставщики моделей», чтобы узнать, поддерживает ли ваш провайдер моделей эту модель.',
       img2txtModel: 'VLM',
       img2txtModelTip:
-        'VLM по умолчанию для каждой новой созданной базы знаний. Она описывает изображение или видео. Если вы не можете найти модель в выпадающем списке, проверьте https://ragflow.io/docs/dev/supported_models, чтобы узнать, поддерживает ли ваш провайдер моделей эту модель.',
+        'VLM по умолчанию для каждой новой созданной базы знаний. Она описывает изображение или видео. Если вы не можете найти модель в выпадающем списке, проверьте страницу «Поставщики моделей», чтобы узнать, поддерживает ли ваш провайдер моделей эту модель.',
       sequence2txtModel: 'ASR',
       sequence2txtModelTip:
         'Модель ASR по умолчанию для каждой новой созданной базы знаний. Используйте эту модель для преобразования голоса в соответствующий текст.',
       rerankModel: 'Rerank',
-      rerankModelTip: `Модель rerank по умолчанию для переранжирования чанков. Если вы не можете найти модель в выпадающем списке, проверьте https://ragflow.io/docs/dev/supported_models, чтобы узнать, поддерживает ли ваш провайдер моделей эту модель.`,
+      rerankModelTip: `Модель rerank по умолчанию для переранжирования чанков. Если вы не можете найти модель в выпадающем списке, проверьте страницу «Поставщики моделей», чтобы узнать, поддерживает ли ваш провайдер моделей эту модель.`,
       ttsModel: 'TTS',
       ttsModelTip:
-        'Модель преобразования текста в речь по умолчанию. Если вы не можете найти модель в выпадающем списке, проверьте https://ragflow.io/docs/dev/supported_models, чтобы узнать, поддерживает ли ваш провайдер моделей эту модель.',
+        'Модель преобразования текста в речь по умолчанию. Если вы не можете найти модель в выпадающем списке, проверьте страницу «Поставщики моделей», чтобы узнать, поддерживает ли ваш провайдер моделей эту модель.',
       workspace: 'рабочее пространство',
       upgrade: 'Обновить',
       addLlmTitle: 'Добавить LLM',
@@ -1299,14 +1309,20 @@ export default {
       modelNameMessage: 'Пожалуйста, введите название вашей модели!',
       modelType: 'Тип модели',
       modelTypeMessage: 'Пожалуйста, введите тип вашей модели!',
-      addLlmBaseUrl: 'Базовый url',
-      baseUrlNameMessage: 'Пожалуйста, введите ваш базовый url!',
+      addLlmBaseUrl: 'Базовый URL',
+      baseUrlNameMessage: 'Пожалуйста, введите ваш базовый URL',
+      mwsApiUrl: 'URL API',
+      mwsApiUrlMessage: 'Введите URL API проекта MWS',
+      mwsApiUrlPlaceholder: 'https://gpt.mwsapis.ru/projects/<project>',
+      mwsToken: 'Токен',
+      mwsTokenMessage: 'Введите токен MWS',
+      mwsTokenPlaceholder: 'API-ключ сервисного аккаунта MWS',
       paddleocr: {
         apiUrl: 'URL API PaddleOCR',
         apiUrlPlaceholder:
           'Например: https://paddleocr-server.com/layout-parsing',
         accessToken: 'Токен доступа AI Studio',
-        accessTokenPlaceholder: 'Ваш токен AI Studio (необязательно)',
+        accessTokenPlaceholder: 'Ваш токен AI Studio',
         algorithm: 'Алгоритм PaddleOCR',
         selectAlgorithm: 'Выбрать алгоритм',
         modelNamePlaceholder: 'Например: paddleocr-from-env-1',
@@ -1322,13 +1338,13 @@ export default {
       endpointIDMessage: 'Пожалуйста, введите Model ID модели',
       addArkApiKey: 'VOLC ARK_API_KEY',
       ArkApiKeyMessage: 'Пожалуйста, введите ваш ARK_API_KEY',
-      bedrockModelNameMessage: 'Пожалуйста, введите название вашей модели!',
+      bedrockModelNameMessage: 'Пожалуйста, введите название вашей модели',
       addBedrockEngineAK: 'ACCESS KEY',
       bedrockAKMessage: 'Пожалуйста, введите ваш ACCESS KEY',
       addBedrockSK: 'SECRET KEY',
       bedrockSKMessage: 'Пожалуйста, введите ваш SECRET KEY',
       bedrockRegion: 'AWS Регион',
-      bedrockRegionMessage: 'Пожалуйста, выберите!',
+      bedrockRegionMessage: 'Пожалуйста, выберите',
       'us-east-2': 'US East (Огайо)',
       'us-east-1': 'US East (Северная Вирджиния)',
       'us-west-1': 'US West (Северная Калифорния)',
@@ -1366,26 +1382,26 @@ export default {
       'us-gov-west-1': 'AWS GovCloud (US-West)',
       addTencentCloudSID: 'TencentCloud Secret ID',
       TencentCloudSIDMessage: 'Пожалуйста, введите ваш Secret ID',
-      addTencentCloudSK: 'TencentCloud Secret Key',
-      TencentCloudSKMessage: 'Пожалуйста, введите ваш Secret Key',
+      addTencentCloudSK: 'TencentCloud SECRET KEY',
+      TencentCloudSKMessage: 'Пожалуйста, введите ваш SECRET KEY',
       SparkModelNameMessage: 'Пожалуйста, выберите модель Spark',
       addSparkAPIPassword: 'Spark APIPassword',
       SparkAPIPasswordMessage: 'Пожалуйста, введите ваш APIPassword',
       addSparkAPPID: 'Spark APP ID',
       SparkAPPIDMessage: 'Пожалуйста, введите ваш APP ID',
-      addSparkAPISecret: 'Spark APISecret',
-      SparkAPISecretMessage: 'Пожалуйста, введите ваш APISecret',
+      addSparkAPISecret: 'Spark API SECRET',
+      SparkAPISecretMessage: 'Пожалуйста, введите ваш API SECRET',
       addSparkAPIKey: 'Spark APIKey',
       SparkAPIKeyMessage: 'Пожалуйста, введите ваш APIKey',
       yiyanModelNameMessage: 'Пожалуйста, введите название модели',
-      addyiyanAK: 'yiyan API KEY',
-      yiyanAKMessage: 'Пожалуйста, введите ваш API KEY',
-      addyiyanSK: 'yiyan Secret KEY',
-      yiyanSKMessage: 'Пожалуйста, введите ваш Secret KEY',
+      addyiyanAK: 'yiyan API Key',
+      yiyanAKMessage: 'Пожалуйста, введите ваш API Key',
+      addyiyanSK: 'yiyan SECRET KEY',
+      yiyanSKMessage: 'Пожалуйста, введите ваш SECRET KEY',
       FishAudioModelNameMessage:
         'Пожалуйста, дайте вашей модели синтеза речи название',
-      addFishAudioAK: 'Fish Audio API KEY',
-      addFishAudioAKMessage: 'Пожалуйста, введите ваш API KEY',
+      addFishAudioAK: 'Fish Audio API Key',
+      addFishAudioAKMessage: 'Пожалуйста, введите ваш API Key',
       addFishAudioRefID: 'FishAudio Reference ID',
       addFishAudioRefIDMessage:
         'Пожалуйста, введите Reference ID (оставьте пустым для использования модели по умолчанию).',
@@ -1453,10 +1469,11 @@ export default {
         chat: 'Чат',
         embedding: 'Эмбеддинг',
         rerank: 'Rerank',
-        sequence2text: 'sequence2text',
+        sequence2text: 'ASR',
         tts: 'TTS',
         image2text: 'OCR',
         speech2text: 'ASR',
+        decision: 'Decision',
       },
       showToc: 'Показать содержание',
       hideToc: 'Скрыть содержание',
@@ -1599,6 +1616,9 @@ export default {
       maxRounds: 'Максимальное количество раундов рефлексии',
       delayAfterError: 'Задержка после ошибки',
       maxRetries: 'Максимальное количество попыток повтора',
+      toolTimeout: 'Таймаут вызова инструмента',
+      toolTimeoutTip:
+        'Таймаут в секундах для одного вызова инструмента (включая MCP). Увеличьте для длительно выполняющихся инструментов.',
       advancedSettings: 'Расширенные настройки',
       addTools: 'Добавить инструменты',
       sysPromptDefaultValue: `
@@ -1626,7 +1646,7 @@ export default {
       dataManipulation: 'Манипуляция данными',
       flow: 'Поток',
       dialog: 'Диалог',
-      cite: 'Цитировать',
+      cite: 'Показывать цитаты',
       citeTip: 'Подсказка цитирования',
       name: 'Название',
       nameMessage: 'Пожалуйста, введите название',
@@ -1746,7 +1766,7 @@ export default {
       bing: 'Microsoft Bing',
       bingDescription:
         'Компонент, который выполняет поиск на https://www.bing.com/, позволяя вам указать количество результатов поиска с помощью TopN. Он дополняет существующие базы знаний. Обратите внимание, что для этого требуется API ключ от microsoft.com.',
-      apiKey: 'API KEY',
+      apiKey: 'API Key',
       country: 'Страна и регион',
       language: 'Язык',
       googleScholar: 'Google Scholar',
@@ -2069,9 +2089,9 @@ export default {
       jsonFormatTip:
         'Вышестоящий компонент должен предоставить JSON строку в следующем формате:',
       toEmailTip: 'to_email: Email получателя (Обязательно)',
-      ccEmailTip: 'cc_email: Email копии (Опционально)',
-      subjectTip: 'subject: Тема email (Опционально)',
-      contentTip: 'content: Содержимое email (Опционально)',
+      ccEmailTip: 'cc_email: Email копии',
+      subjectTip: 'subject: Тема email',
+      contentTip: 'content: Содержимое email',
       jsonUploadTypeErrorMessage: 'Пожалуйста, загрузите json файл',
       jsonUploadContentErrorMessage: 'Ошибка json файла',
       iteration: 'Итерация',
@@ -2443,7 +2463,7 @@ export default {
         bodyTemplate: 'Шаблон тела',
         basic: 'Basic',
         bearer: 'Bearer',
-        apiKey: 'API-ключ',
+        apiKey: 'API Key',
         queryParameters: 'Параметры запроса',
         headerParameters: 'Параметры заголовка',
         requestBodyParameters: 'Параметры тела запроса',
@@ -2465,7 +2485,7 @@ export default {
       failed: 'Ошибка',
       logTitle: 'Заголовок',
       tags: 'Теги',
-      canvasCategory: 'Категория канваса',
+      agentCategory: 'Категория канваса',
     },
     llmTools: {
       bad_calculator: {
@@ -2654,10 +2674,10 @@ export default {
         share: 'Поделиться',
       },
 
-      serviceStatus: 'Статус сервиса',
-      userManagement: 'Управление пользователями',
-      sandboxSettings: 'Настройки песочницы',
-      registrationWhitelist: 'Белый список регистрации',
+      serviceStatus: 'Сервисы',
+      userManagement: 'Пользователи',
+      sandboxSettings: 'Песочница',
+      registrationWhitelist: 'Белый список',
       roles: 'Роли',
       monitoring: 'Мониторинг',
 
@@ -2763,7 +2783,7 @@ export default {
       importWhitelist: 'Импорт белого списка (Excel)',
       importSelectExcelFile: 'Excel файл (.xlsx)',
       importOverwriteExistingEmails: 'Перезаписать существующие emails',
-      importInvalidExcelFile: 'Пожалуйста, выберите действительный Excel файл',
+      importValidExcelFile: 'Пожалуйста, выберите действительный Excel файл',
       importFileRequired: 'Пожалуйста, выберите файл для импорта',
       importFileTips:
         'Файл должен содержать один заголовочный столбец с именем <code>email</code>.',
@@ -2777,7 +2797,6 @@ export default {
       permission: 'Права доступа',
 
       agentTitle: 'Название агента',
-      canvasCategory: 'Категория канваса',
 
       newRole: 'Новая роль',
       addNewRole: 'Добавить новую роль',
@@ -2796,18 +2815,14 @@ export default {
     },
     explore: {
       title: 'Запуск',
-      canvasList: 'Список канвасов',
       sessions: 'Сессии',
       newSession: 'Новая сессия',
       newSessionLabel: 'Начать новый разговор',
       deleteSession: 'Удалить сессию',
-      searchCanvas: 'Поиск по канвасу...',
       searchSessions: 'Поиск по сессиям...',
-      noCanvasSelected: 'Выберите канвас',
       noSessionSelected: 'Выберите сессию или создайте новую',
       noSessionsFound: 'Сессии не найдены',
       createFirstSession: 'Создайте первую сессию',
-      noCanvasFound: 'Канвасы не найдены',
       deleteSelectedConfirm: 'Удалить выбранные сеансы ({{count}})?',
       batchDeleteSessions: 'Удалить сессии',
     },

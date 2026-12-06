@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"slices"
 )
 
 // AgentCallbackInput is the input to the agent callback OnStart.
@@ -102,14 +103,7 @@ func filterOptions(name string, opts []RunOption) []RunOption {
 			tmp := &runOptions{}
 			fn(tmp)
 			if tmp.agentNames != nil {
-				match := false
-				for _, n := range tmp.agentNames {
-					if n == name {
-						match = true
-						break
-					}
-				}
-				if !match {
+				if !slices.Contains(tmp.agentNames, name) {
 					continue
 				}
 			}
@@ -152,14 +146,7 @@ func filterCallbackHandlersForNestedAgents(name string, opts []RunOption) []RunO
 			tmp := &runOptions{}
 			fn(tmp)
 			if tmp.agentNames != nil {
-				match := false
-				for _, n := range tmp.agentNames {
-					if n == name {
-						match = true
-						break
-					}
-				}
-				if !match {
+				if !slices.Contains(tmp.agentNames, name) {
 					continue
 				}
 			}
@@ -188,7 +175,7 @@ func SetRunLocalValue(ctx context.Context, key string, val any) error {
 	if rc == nil || rc.Session == nil {
 		return errNotInAgentExec
 	}
-	rc.Session.Values[key] = val
+	rc.Session.setValue(key, val)
 	return nil
 }
 
@@ -197,7 +184,7 @@ func GetRunLocalValue(ctx context.Context, key string) (any, bool, error) {
 	if rc == nil || rc.Session == nil {
 		return nil, false, errNotInAgentExec
 	}
-	v, ok := rc.Session.Values[key]
+	v, ok := rc.Session.getValue(key)
 	return v, ok, nil
 }
 
@@ -206,25 +193,29 @@ func DeleteRunLocalValue(ctx context.Context, key string) error {
 	if rc == nil || rc.Session == nil {
 		return errNotInAgentExec
 	}
-	delete(rc.Session.Values, key)
+	rc.Session.deleteValue(key)
 	return nil
 }
 
 func SendEvent(ctx context.Context, event *AgentEvent) error {
 	ec := getChatModelExecCtx(ctx)
-	if ec == nil || ec.generator == nil {
+	if !ec.canSend() {
 		return errNotInAgentExec
 	}
-	ec.send(event)
+	if !ec.send(event) {
+		return errAgentEventTypeMismatch
+	}
 	return nil
 }
 
 func TypedSendEvent[M MessageType](ctx context.Context, event *TypedAgentEvent[M]) error {
 	ec := getReActExecCtx[M](ctx)
-	if ec == nil || ec.generator == nil {
+	if !ec.canSend() {
 		return errNotInAgentExec
 	}
-	ec.send(event)
+	if !ec.send(event) {
+		return errAgentEventTypeMismatch
+	}
 	return nil
 }
 
@@ -233,6 +224,7 @@ type AgentExecError struct{ Message string }
 func (e *AgentExecError) Error() string { return e.Message }
 
 var errNotInAgentExec = &AgentExecError{Message: "must be called within ReActAgent Run/Resume"}
+var errAgentEventTypeMismatch = &AgentExecError{Message: "event type does not match the active ReAct agent"}
 
 // checkGobEncodability probes whether the value can be gob-encoded as part of
 // a map[string]any, which is exactly how session values are serialized during

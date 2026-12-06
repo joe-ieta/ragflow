@@ -1,11 +1,18 @@
 import { useSetModalState } from '@/hooks/common-hooks';
-import { useSetDocumentParser } from '@/hooks/use-document-request';
+import {
+  useRunDocument,
+  useSetDocumentPipelineParser,
+  DocumentKeys,
+} from '@/hooks/use-document-request';
+import { useQueryClient } from '@tanstack/react-query';
 import { IDocumentInfo } from '@/interfaces/database/document';
 import { IChangeParserRequestBody } from '@/interfaces/request/document';
 import { useCallback, useState } from 'react';
 
 export const useChangeDocumentParser = () => {
-  const { setDocumentParser, loading } = useSetDocumentParser();
+  const queryClient = useQueryClient();
+  const { setDocumentPipelineParser, loading } = useSetDocumentPipelineParser();
+  const { runDocumentByIds } = useRunDocument();
   const [record, setRecord] = useState<IDocumentInfo>({} as IDocumentInfo);
 
   const {
@@ -14,23 +21,64 @@ export const useChangeDocumentParser = () => {
     showModal: showChangeParserModal,
   } = useSetModalState();
 
+  const {
+    visible: reparseVisible,
+    hideModal: hideReparseModal,
+    showModal: showReparseModal,
+  } = useSetModalState();
+
   const onChangeParserOk = useCallback(
     async (parserConfigInfo: IChangeParserRequestBody) => {
       if (record?.id && record?.dataset_id) {
-        const ret = await setDocumentParser({
+        // The document endpoint takes `parser_id` and a pipeline-shaped
+        // parser_config.
+        const ret = await setDocumentPipelineParser({
           parserId: parserConfigInfo.parser_id,
           pipelineId: parserConfigInfo.pipeline_id || '',
+          pipelineVersionId: parserConfigInfo.pipeline_version_id || '',
           documentId: record?.id,
           datasetId: record?.dataset_id,
           parserConfig: parserConfigInfo.parser_config,
+          parse_type: parserConfigInfo.parse_type,
         });
         if (ret === 0) {
+          // Refresh the document list so the reopened dialog reflects the newly
+          // pinned version instead of the stale record (design section 8).
+          queryClient.invalidateQueries({ queryKey: DocumentKeys.all() });
           hideChangeParserModal();
+          if (record.chunk_count > 0) {
+            showReparseModal();
+          }
         }
       }
     },
-    [record?.id, record?.dataset_id, setDocumentParser, hideChangeParserModal],
+    [
+      record?.id,
+      record?.dataset_id,
+      record?.chunk_count,
+      queryClient,
+      setDocumentPipelineParser,
+      hideChangeParserModal,
+      showReparseModal,
+    ],
   );
+
+  // Chunks exist and the parser settings just changed, so ask before dropping
+  // them and re-ingesting with the saved settings.
+  const confirmReparse = useCallback(async () => {
+    if (record?.id) {
+      try {
+        await runDocumentByIds({
+          documentIds: [record.id],
+          run: 1,
+          option: { delete: true, apply_kb: false },
+        });
+      } catch (error) {
+        console.warn(error);
+      }
+    }
+    hideReparseModal();
+  }, [record, runDocumentByIds, hideReparseModal]);
 
   const handleShowChangeParserModal = useCallback(
     (row: IDocumentInfo) => {
@@ -47,6 +95,9 @@ export const useChangeDocumentParser = () => {
     hideChangeParserModal,
     showChangeParserModal: handleShowChangeParserModal,
     changeParserRecord: record,
+    reparseVisible,
+    hideReparseModal,
+    confirmReparse,
   };
 };
 

@@ -2,13 +2,23 @@ package layout
 
 import (
 	"math"
-	"regexp"
 	"sort"
 	"strings"
 
 	pdf "ragflow/internal/deepdoc/parser/pdf/type"
 	util "ragflow/internal/deepdoc/parser/pdf/util"
 )
+
+// hasCJK reports whether s contains a CJK rune. CJK scripts do not separate
+// words with spaces, so geometric gaps between their glyphs must not become one.
+func hasCJK(s string) bool {
+	for _, r := range s {
+		if pdf.IsCJK(r) {
+			return true
+		}
+	}
+	return false
+}
 
 // CharsToBoxes converts raw characters to initial text boxes by grouping
 // characters into lines based on vertical overlap.
@@ -27,6 +37,11 @@ func CharsToBoxes(chars []pdf.TextChar, pageNum int, sortByTop bool) []pdf.TextB
 
 	boxes := make([]pdf.TextBox, 0, len(lines))
 	for _, line := range lines {
+		// GroupCharsToLines sorts by Bottom (or Top), so a raised superscript
+		// arrives before the base line and LineToTextBox would prepend it
+		// ("2I C" instead of "I2C"). Re-order each line X-first within fuzzy Y
+		// bands before assembling text and splitting columns.
+		sortLineByXY(line)
 		thr := threshold
 		if thr > 100 {
 			// No significant column gaps on this page → use per-line threshold.
@@ -36,10 +51,54 @@ func CharsToBoxes(chars []pdf.TextChar, pageNum int, sortByTop bool) []pdf.TextB
 		for _, sub := range subLines {
 			box := LineToTextBox(sub)
 			box.PageNumber = pageNum
+			box.HasPageNumber = true
 			boxes = append(boxes, box)
 		}
 	}
 	return boxes
+}
+
+// sortLineByXY orders one line's glyphs by X inside fuzzy Y bands (half the
+// median glyph height), falling back to Y across clearly different baselines.
+// Superscripts/subscripts stay at their text position instead of sorting to
+// the start of the line.
+//
+// Bands are assigned before sorting: a pairwise |Top difference| comparator is
+// not transitive (Top 0/4/8 with band 5 forms a cycle), and sort.SliceStable
+// requires a strict weak ordering.
+func sortLineByXY(chars []pdf.TextChar) {
+	if len(chars) < 2 {
+		return
+	}
+	band := util.MedianCharHeight(chars) * 0.5
+	if band <= 0 {
+		return
+	}
+	type glyph struct {
+		char pdf.TextChar
+		band int
+	}
+	glyphs := make([]glyph, len(chars))
+	for i, c := range chars {
+		glyphs[i] = glyph{char: c}
+	}
+	sort.SliceStable(glyphs, func(i, j int) bool { return glyphs[i].char.Top < glyphs[j].char.Top })
+	bandIdx := 0
+	for i := 1; i < len(glyphs); i++ {
+		if math.Abs(glyphs[i].char.Top-glyphs[i-1].char.Top) >= band {
+			bandIdx++
+		}
+		glyphs[i].band = bandIdx
+	}
+	sort.SliceStable(glyphs, func(i, j int) bool {
+		if glyphs[i].band != glyphs[j].band {
+			return glyphs[i].band < glyphs[j].band
+		}
+		return glyphs[i].char.X0 < glyphs[j].char.X0
+	})
+	for i := range chars {
+		chars[i] = glyphs[i].char
+	}
 }
 
 // perLineXGapThreshold computes a dynamic X-gap threshold for column
@@ -112,7 +171,21 @@ func splitLineByXGap(chars []pdf.TextChar, threshold float64) [][]pdf.TextChar {
 
 // ---- internal helpers ----
 
-// groupCharsToLines groups characters into horizontal lines based on vertical overlap.
+// GroupCharsToLines groups characters into horizontal lines based on vertical
+// overlap, and returns each line in reading order. The input slice is sorted in
+// place.
+//
+// The vertical key (Top, or Bottom when sortByTop is false) only decides which
+// line a character joins; it must not decide the character order inside a line.
+// Superscripts and subscripts share their line's vertical band but sit above or
+// below the baseline, so keeping the vertical-first order moves them to the front
+// (or the back) of the assembled text — `图 3. I²C 时序图` came out as
+// `2图 3. IC 时序图` — and leaves splitLineByXGap and LineToTextBox, which both
+// measure the gap between consecutive characters, with non-monotonic X positions
+// and therefore negative gaps. Each line is re-sorted by X0 once grouping is done;
+// the sort is stable, so characters sharing an X0 keep the order the vertical pass
+// left them in (their own relative X is undefined, so the pass decides). X0 is
+// assumed finite: a NaN X0 defeats the gap measurement whichever key orders it.
 func GroupCharsToLines(chars []pdf.TextChar, sortByTop bool) [][]pdf.TextChar {
 	if len(chars) == 0 {
 		return nil
@@ -156,6 +229,9 @@ func GroupCharsToLines(chars []pdf.TextChar, sortByTop bool) [][]pdf.TextChar {
 	if len(currentLine) > 0 {
 		lines = append(lines, currentLine)
 	}
+	for _, line := range lines {
+		sort.SliceStable(line, func(i, j int) bool { return line[i].X0 < line[j].X0 })
+	}
 	return lines
 }
 
@@ -168,14 +244,7 @@ func verticalOverlap(a, b pdf.TextChar) bool {
 	return math.Abs(a.Top-b.Top) < mh*0.5
 }
 
-// lineToTextBox converts a line of characters to a single pdf.TextBox.
-// asciiWordPattern matches strings composed entirely of ASCII word
-// characters. Python uses re.match (prefix match) — the stricter
-// full-string match here is equivalent in practice because each
-// pdf.TextChar.Text is a single rune, so prevText+currText ≤ 2 chars.
-// Python: pdf_parser.py:1528 re.match(r"[0-9a-zA-Z,.:;!%]+", ...)
-var asciiWordPattern = regexp.MustCompile(`^[0-9a-zA-Z,.:;!%]+$`)
-
+// LineToTextBox converts a line of characters to a single pdf.TextBox.
 func LineToTextBox(chars []pdf.TextChar) pdf.TextBox {
 	if len(chars) == 0 {
 		return pdf.TextBox{}
@@ -186,21 +255,32 @@ func LineToTextBox(chars []pdf.TextChar) pdf.TextBox {
 		Top:    chars[0].Top,
 		Bottom: chars[0].Bottom,
 	}
+	// Recover missing spaces from geometry: many PDFs encode no space glyphs and
+	// separate words by positioning alone. For a script that separates words with
+	// spaces, a gap wider than a fraction of the mean char width is a word
+	// boundary; intra-word kerns fall well below it. CJK is excluded: it does not
+	// write inter-word spaces, so a gap between CJK glyphs is ordinary tracking,
+	// not a boundary.
+	var sumWidth float64
+	var nWidth int
+	for _, c := range chars {
+		if strings.TrimSpace(c.Text) != "" {
+			sumWidth += c.X1 - c.X0
+			nWidth++
+		}
+	}
+	var spaceGap float64
+	if nWidth > 0 {
+		spaceGap = (sumWidth / float64(nWidth)) * 0.25
+	}
 	var textParts []string
 	for i, c := range chars {
-		// Insert space between adjacent ASCII words with a visible gap.
-		// Python: pdf_parser.py:1524-1532 __img_ocr space insertion.
-		if i > 0 {
+		if i > 0 && spaceGap > 0 {
 			prev := chars[i-1]
-			prevText := strings.TrimSpace(prev.Text)
-			currText := strings.TrimSpace(c.Text)
-			if prevText != "" && currText != "" {
-				gap := c.X0 - prev.X1
-				minWidth := math.Min(c.X1-c.X0, prev.X1-prev.X0)
-				if gap >= minWidth/2 &&
-					asciiWordPattern.MatchString(prevText+currText) {
-					textParts = append(textParts, " ")
-				}
+			if strings.TrimSpace(prev.Text) != "" && strings.TrimSpace(c.Text) != "" &&
+				!hasCJK(prev.Text) && !hasCJK(c.Text) &&
+				c.X0-prev.X1 > spaceGap {
+				textParts = append(textParts, " ")
 			}
 		}
 		box.X0 = math.Min(box.X0, c.X0)

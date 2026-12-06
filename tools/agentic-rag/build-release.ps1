@@ -44,7 +44,7 @@ function Invoke-Docker([string[]]$Arguments) {
     if ($LASTEXITCODE -ne 0) { throw "Docker command failed: $($Arguments -join ' ')" }
 }
 
-$dependencyContext = Join-Path $repo 'ragflow_deps'
+$dependencyContext = Join-Path $repo 'deps'
 $dependencyDockerfile = Join-Path $dependencyContext 'Dockerfile'
 $images = @()
 foreach ($architecture in $architectures) {

@@ -24,6 +24,7 @@ import (
 	"ragflow/internal/common"
 	"ragflow/internal/dao"
 	"ragflow/internal/entity"
+	permissionresponse "ragflow/internal/permission/response"
 
 	"gorm.io/gorm"
 )
@@ -68,18 +69,23 @@ func NewLangfuseService() *LangfuseService {
 }
 
 // SetAPIKey validates and stores (insert or update) the Langfuse credentials
-// for a tenant.
-func (s *LangfuseService) SetAPIKey(tenantID, secretKey, publicKey, host string) (*entity.TenantLangfuse, common.ErrorCode, error) {
+// for the current tenant.
+func (s *LangfuseService) SetAPIKey(ctx context.Context, secretKey, publicKey, host string) (*entity.TenantLangfuse, common.ErrorCode, error) {
+	tenantID, err := requireCurrentTenantID(ctx)
+	if err != nil {
+		code, normalized := permissionresponse.NormalizeHidden(err)
+		return nil, code, normalized
+	}
 	if secretKey == "" || publicKey == "" || host == "" {
-		return nil, common.CodeDataError, errors.New("Missing required fields")
+		return nil, common.CodeDataError, errors.New("missing required fields")
 	}
 
-	ok, err := s.verifier.AuthCheck(context.Background(), host, publicKey, secretKey)
+	ok, err := s.verifier.AuthCheck(ctx, host, publicKey, secretKey)
 	if err != nil {
 		return nil, common.CodeServerError, err
 	}
 	if !ok {
-		return nil, common.CodeDataError, errors.New("Invalid Langfuse keys")
+		return nil, common.CodeDataError, errors.New("invalid Langfuse keys")
 	}
 
 	row := &entity.TenantLangfuse{
@@ -89,17 +95,22 @@ func (s *LangfuseService) SetAPIKey(tenantID, secretKey, publicKey, host string)
 		Host:      host,
 	}
 
-	if err := s.langfuseDAO.SaveByTenantID(row); err != nil {
+	if err = s.langfuseDAO.SaveByTenantID(ctx, dao.DB, row); err != nil {
 		return nil, common.CodeServerError, err
 	}
 
 	return row, common.CodeSuccess, nil
 }
 
-// GetAPIKey returns the stored credentials enriched with the Langfuse project
-// id/name.
-func (s *LangfuseService) GetAPIKey(tenantID string) (*entity.LangfuseInfoResponse, common.ErrorCode, string, error) {
-	row, err := s.langfuseDAO.GetByTenantID(tenantID)
+// GetAPIKey returns the current tenant credentials enriched with the Langfuse
+// project id/name.
+func (s *LangfuseService) GetAPIKey(ctx context.Context) (*entity.LangfuseInfoResponse, common.ErrorCode, string, error) {
+	tenantID, err := requireCurrentTenantID(ctx)
+	if err != nil {
+		code, normalized := permissionresponse.NormalizeHidden(err)
+		return nil, code, "", normalized
+	}
+	row, err := s.langfuseDAO.GetByTenantID(ctx, dao.DB, tenantID)
 	if err != nil {
 		return nil, common.CodeServerError, "", err
 	}
@@ -107,7 +118,7 @@ func (s *LangfuseService) GetAPIKey(tenantID string) (*entity.LangfuseInfoRespon
 		return nil, common.CodeSuccess, "Have not record any Langfuse keys.", nil
 	}
 
-	projectID, projectName, err := s.verifier.GetProject(context.Background(), row.Host, row.PublicKey, row.SecretKey)
+	projectID, projectName, err := s.verifier.GetProject(ctx, row.Host, row.PublicKey, row.SecretKey)
 	if err != nil {
 		if errors.Is(err, ErrLangfuseUnauthorized) {
 			return nil, common.CodeDataError, "Invalid Langfuse keys loaded", err
@@ -129,9 +140,14 @@ func (s *LangfuseService) GetAPIKey(tenantID string) (*entity.LangfuseInfoRespon
 	return info, common.CodeSuccess, "success", nil
 }
 
-// DeleteAPIKey removes the stored credentials for a tenant.
-func (s *LangfuseService) DeleteAPIKey(tenantID string) (bool, common.ErrorCode, string, error) {
-	if err := s.langfuseDAO.DeleteExistingByTenantID(tenantID); err != nil {
+// DeleteAPIKey removes the stored credentials for the current tenant.
+func (s *LangfuseService) DeleteAPIKey(ctx context.Context) (bool, common.ErrorCode, string, error) {
+	tenantID, err := requireCurrentTenantID(ctx)
+	if err != nil {
+		code, normalized := permissionresponse.NormalizeHidden(err)
+		return false, code, "", normalized
+	}
+	if err := s.langfuseDAO.DeleteExistingByTenantID(ctx, dao.DB, tenantID); err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return false, common.CodeSuccess, "Have not record any Langfuse keys.", nil
 		}

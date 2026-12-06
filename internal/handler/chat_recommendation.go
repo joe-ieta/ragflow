@@ -17,13 +17,14 @@
 package handler
 
 import (
-	"net/http"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 
 	"ragflow/internal/common"
 	"ragflow/internal/service"
+
+	"go.uber.org/zap"
 )
 
 // ChatRecommendationRequest is the request body for POST /api/v1/chat/recommendation.
@@ -42,26 +43,23 @@ type ChatRecommendationRequest struct {
 // @Success 200 {object} map[string]interface{}
 // @Router /api/v1/chat/recommendation [post]
 func (h *ChatHandler) Recommendation(c *gin.Context) {
-	user, errorCode, errorMessage := GetUser(c)
-	if errorCode != common.CodeSuccess {
-		jsonError(c, errorCode, errorMessage)
-		return
-	}
 
 	var req ChatRecommendationRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusOK, gin.H{"code": common.CodeArgumentError, "data": nil, "message": "question is required"})
+		common.RespondError(c, common.CodeArgumentError, "question is required")
 		return
 	}
 	if strings.TrimSpace(req.Question) == "" {
-		c.JSON(http.StatusOK, gin.H{"code": common.CodeArgumentError, "data": nil, "message": "question is required"})
+		common.RespondError(c, common.CodeArgumentError, "question is required")
 		return
 	}
-	questions, err := service.GenerateRelatedQuestions(user.ID, req.Question, req.SearchID, h.searchSvc, h.tenantSvc, h.llm)
+	ctx := c.Request.Context()
+	questions, err := service.GenerateRelatedQuestions(ctx, req.Question, req.SearchID, h.searchSvc, h.modelFactory)
 	if err != nil {
-		jsonInternalError(c, err)
+		common.Warn("chat recommendation failed", zap.String("error", err.Error()))
+		common.RespondError(c, common.CodeOperatingError, err.Error())
 		return
 	}
 
-	jsonResponse(c, common.CodeSuccess, questions, "success")
+	common.RespondSuccessList(c, questions, "success")
 }

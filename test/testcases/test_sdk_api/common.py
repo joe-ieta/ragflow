@@ -1,5 +1,5 @@
 #
-#  Copyright 2025 The InfiniFlow Authors. All Rights Reserved.
+#  Copyright 2026 The InfiniFlow Authors. All Rights Reserved.
 #
 #  Licensed under the Apache License, Version 2.0 (the "License");
 #  you may not use this file except in compliance with the License.
@@ -17,7 +17,7 @@
 from pathlib import Path
 
 from ragflow_sdk import Chat, Chunk, DataSet, Document, RAGFlow, Session
-from utils.file_utils import create_txt_file
+from test.testcases.utils.file_utils import create_txt_file
 
 
 REST_API_MAX_PAGE_SIZE = 100

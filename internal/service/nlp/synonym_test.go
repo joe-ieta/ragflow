@@ -49,7 +49,7 @@ func init() {
 	testSynonymWordNetDir = "../../../resource/wordnet"
 }
 
-// MockRedisClient is a mock implementation of RedisClient for testing
+// MockRedisClient is a mock implementation of Client for testing
 type MockRedisClient struct {
 	data map[string]string
 }
@@ -258,9 +258,9 @@ func TestSynonymLoadNoRedis(t *testing.T) {
 	s.load()
 
 	// Lookup num should remain unchanged
-	originalNum := s.lookupNum
+	originalNum := s.lookupNum.Load()
 	s.load()
-	if s.lookupNum != originalNum {
+	if s.lookupNum.Load() != originalNum {
 		t.Error("Lookup num should not change when Redis is nil")
 	}
 }

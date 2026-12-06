@@ -1,13 +1,23 @@
+/*
+ *  Copyright 2026 The InfiniFlow Authors. All Rights Reserved.
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ */
+
 import { lazy, memo, Suspense } from 'react';
-import {
-  createBrowserRouter,
-  Navigate,
-  redirect,
-  type RouteObject,
-} from 'react-router';
+import { createBrowserRouter, Navigate, type RouteObject } from 'react-router';
 import FallbackComponent from './components/fallback-component';
 import { IS_ENTERPRISE } from './pages/admin/utils';
-import authorizationUtil from './utils/authorization-util';
 
 export enum Routes {
   Root = '/',
@@ -21,6 +31,7 @@ export enum Routes {
   Agent = '/agent',
   AgentTemplates = '/agent-templates',
   Agents = '/agents',
+  Pipeline = '/pipeline',
   Explore = '/explore',
   AgentExplore = `${Routes.Agent}/:id/explore`,
   Memories = '/memories',
@@ -43,6 +54,7 @@ export enum Routes {
   Plan = '/plan',
   Model = '/model',
   Prompt = '/prompt',
+  CompilationTemplatesEditNext = '/compilation-templates/edit-next',
   DataSource = '/data-source',
   DataSourceDetailPage = '/data-source-detail-page',
   ChatChannel = '/chat-channel',
@@ -60,6 +72,7 @@ export enum Routes {
   Result = '/result',
   ResultView = `${Chunk}${Result}`,
   KnowledgeGraph = '/knowledge-graph',
+  Compilation = '/compilation',
   AgentLogPage = '/agent-log-page',
   AgentShare = '/agent/share',
   ChatShare = `${Chats}/share`,
@@ -150,16 +163,6 @@ const routeConfigOptions = [
     path: Routes.Root,
     layout: false,
     Component: () => import('@/layouts/root-layout'),
-    loader: ({ request }: { request: Request }) => {
-      const url = new URL(request.url);
-      const auth = url.searchParams.get('auth');
-      if (auth) {
-        authorizationUtil.setAuthorization(auth);
-        url.searchParams.delete('auth');
-        return redirect(`${url.pathname}${url.search}`);
-      }
-      return null;
-    },
     children: [
       {
         path: Routes.Root,
@@ -201,7 +204,7 @@ const routeConfigOptions = [
           },
           {
             path: `${Routes.DatasetBase}${Routes.DataSetSetting}/:id`,
-            Component: () => import('@/pages/dataset/dataset-setting'),
+            Component: () => import('@/pages/dataset/setting'),
           },
         ],
       },
@@ -260,9 +263,7 @@ const routeConfigOptions = [
         children: [
           {
             path: Routes.UserSetting,
-            element: (
-              <Navigate to={`/user-setting${Routes.DataSource}`} replace />
-            ),
+            element: <Navigate to={`/user-setting/model`} replace />,
           },
           {
             path: `${Routes.UserSetting}/profile`,
@@ -310,8 +311,24 @@ const routeConfigOptions = [
     ],
   },
   {
+    path: Routes.CompilationTemplatesEditNext,
+    layout: false,
+    Component: () =>
+      import('@/pages/user-setting/compilation-templates/edit-next'),
+  },
+  {
+    path: `${Routes.CompilationTemplatesEditNext}/:id`,
+    layout: false,
+    Component: () =>
+      import('@/pages/user-setting/compilation-templates/edit-next'),
+  },
+  {
     path: `${Routes.SearchShare}`,
     Component: () => import('@/pages/next-search/share'),
+  },
+  {
+    path: `${Routes.DatasetBase}${Routes.Compilation}/:id`,
+    Component: () => import('@/pages/dataset/compilation'),
   },
   {
     path: Routes.Agent,
@@ -326,6 +343,10 @@ const routeConfigOptions = [
         errorElement: <FallbackComponent />,
       },
     ],
+  },
+  {
+    path: `${Routes.Pipeline}/:id`,
+    Component: () => import('@/pages/builtin-pipeline'),
   },
   {
     path: `${Routes.AgentLogPage}/:id`,

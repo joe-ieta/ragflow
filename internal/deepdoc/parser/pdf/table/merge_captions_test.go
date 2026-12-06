@@ -13,9 +13,8 @@ func TestMergeCaptions_Unit(t *testing.T) {
 		{Text: "F", LayoutType: "figure", Positions: []pdf.Position{{PageNumbers: []int{0, 0}, Left: 40, Right: 60, Top: 30, Bottom: 45}}},
 		{Text: "C", LayoutType: "figure caption", Positions: []pdf.Position{{PageNumbers: []int{0, 0}, Left: 40, Right: 60, Top: 80, Bottom: 95}}},
 	}
-	figures := pdf.CollectFigures(sections)
 
-	result := MergeCaptions(sections, figures)
+	result := MergeCaptions(sections)
 
 	// Caption removed.
 	if len(result) != 1 {
@@ -36,9 +35,8 @@ func TestMergeCaptions_TableCaption(t *testing.T) {
 		{Text: "T", LayoutType: "table", Positions: []pdf.Position{{PageNumbers: []int{0, 0}, Left: 40, Right: 60, Top: 30, Bottom: 45}}},
 		{Text: "C", LayoutType: "table caption", Positions: []pdf.Position{{PageNumbers: []int{0, 0}, Left: 40, Right: 60, Top: 80, Bottom: 95}}},
 	}
-	figures := pdf.CollectFigures(sections)
 
-	result := MergeCaptions(sections, figures)
+	result := MergeCaptions(sections)
 
 	if len(result) != 1 {
 		t.Fatalf("expected 1 section after merge, got %d", len(result))
@@ -62,13 +60,34 @@ func TestMergeCaptions_EuclideanDistance(t *testing.T) {
 			{PageNumbers: []int{0, 0}, Left: 0, Right: 100, Top: 70, Bottom: 80},
 		}},
 	}
-	figures := pdf.CollectFigures(sections)
-	result := MergeCaptions(sections, figures)
+	result := MergeCaptions(sections)
 	// Caption merged into figure — verified by figure Text containing caption.
 	if len(result) != 1 {
 		t.Fatalf("expected 1 section after merge, got %d", len(result))
 	}
 	if !strings.Contains(result[0].Text, "close") {
 		t.Errorf("figure Text should contain caption 'close', got %q", result[0].Text)
+	}
+}
+
+// TestMergeCaptions_FigureCaptionNoTargetKept locks the production behavior
+// change flagged as untested in review: a figure caption with NO nearby figure
+// section is KEPT as its own section. A pure-image figure has no text section
+// to merge into, so removing the caption (the old behavior) would silently drop
+// caption text that Python keeps (07_mixed_content 'Figure 1/2').
+func TestMergeCaptions_FigureCaptionNoTargetKept(t *testing.T) {
+	sections := []pdf.Section{
+		{Text: "Figure 2: system architecture overview", LayoutType: "figure caption",
+			Positions: []pdf.Position{{PageNumbers: []int{0, 0}, Left: 40, Right: 160, Top: 300, Bottom: 315}}},
+	}
+	result := MergeCaptions(sections)
+	if len(result) != 1 {
+		t.Fatalf("figure caption with no parent must be kept, got %d sections", len(result))
+	}
+	if result[0].LayoutType != "figure caption" {
+		t.Errorf("expected figure caption kept as its own section, got LayoutType %q", result[0].LayoutType)
+	}
+	if result[0].Text != "Figure 2: system architecture overview" {
+		t.Errorf("caption text must be preserved, got %q", result[0].Text)
 	}
 }

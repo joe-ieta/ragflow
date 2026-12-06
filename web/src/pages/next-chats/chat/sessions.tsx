@@ -21,6 +21,7 @@ import {
 import {
   LucideCopyX,
   LucideListChecks,
+  LucideLoader2,
   LucidePanelLeftClose,
   LucidePlus,
   LucideSend,
@@ -30,10 +31,12 @@ import {
 import { useCallback, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useParams } from 'react-router';
+import { useChatStreamStore } from '../chat-stream/store';
 import { useChatUrlParams } from '../hooks/use-chat-url';
 import { useHandleClickConversationCard } from '../hooks/use-click-card';
 import { useSelectDerivedConversationList } from '../hooks/use-select-conversation-list';
 import { ConversationDropdown } from './conversation-dropdown';
+import { cn } from '@/lib/utils';
 
 type SessionProps = Pick<
   ReturnType<typeof useHandleClickConversationCard>,
@@ -43,16 +46,22 @@ export function Sessions({ handleConversationCardClick }: SessionProps) {
   const { t } = useTranslation();
   const {
     list: conversationList,
+    total,
     addTemporaryConversation,
     removeTemporaryConversation,
     handleInputChange,
     searchString,
+    loadingMore,
+    handleScroll,
   } = useSelectDerivedConversationList();
   const { data } = useFetchChat();
   const { visible, switchVisible } = useSetModalState(true);
   const { removeSessions } = useRemoveSessions();
   const { setConversationBoth } = useChatUrlParams();
   const { conversationId } = useGetChatSearchParams();
+  const removeStreamSessions = useChatStreamStore(
+    (state) => state.removeSessions,
+  );
 
   // Selection mode state
   const [selectionMode, setSelectionMode] = useState(false);
@@ -83,10 +92,22 @@ export function Sessions({ handleConversationCardClick }: SessionProps) {
     });
   }, []);
 
+  // Selected items that are still visible under the current search filter.
+  // Batch deletion and the selected count must act on this set — selectedIds
+  // alone would include items filtered out of view by the search.
+  const visibleSelectedIds = useMemo(
+    () =>
+      conversationList.filter((x) => selectedIds.has(x.id)).map((x) => x.id),
+    [conversationList, selectedIds],
+  );
+
   // Toggle select all
   const toggleSelectAll = useCallback(() => {
     setSelectedIds((prev) => {
-      if (prev.size === conversationList.length) {
+      const allVisibleSelected =
+        conversationList.length > 0 &&
+        conversationList.every((x) => prev.has(x.id));
+      if (allVisibleSelected) {
         return new Set();
       }
       return new Set(conversationList.map((x) => x.id));
@@ -95,22 +116,23 @@ export function Sessions({ handleConversationCardClick }: SessionProps) {
 
   // Batch delete
   const handleBatchDelete = useCallback(async () => {
-    if (selectedIds.size === 0) {
+    if (visibleSelectedIds.length === 0) {
       return;
     }
 
-    const selectedIdList = Array.from(selectedIds);
     const currentConversationDeleted = conversationId
-      ? selectedIdList.includes(conversationId)
+      ? visibleSelectedIds.includes(conversationId)
       : false;
     const temporaryIdSet = new Set(
       conversationList.filter((item) => item.is_new).map((item) => item.id),
     );
     const persistedIds: string[] = [];
+    const removedTemporaryIds: string[] = [];
 
-    selectedIdList.forEach((id) => {
+    visibleSelectedIds.forEach((id) => {
       if (temporaryIdSet.has(id)) {
         removeTemporaryConversation(id);
+        removedTemporaryIds.push(id);
       } else {
         persistedIds.push(id);
       }
@@ -120,6 +142,13 @@ export function Sessions({ handleConversationCardClick }: SessionProps) {
     if (persistedIds.length > 0) {
       removeCode = await removeSessions(persistedIds);
     }
+
+    // Purge the streaming store for every id that actually went away, aborting
+    // any in-flight stream so it can't keep writing into a dead session.
+    removeStreamSessions([
+      ...removedTemporaryIds,
+      ...(removeCode === 0 ? persistedIds : []),
+    ]);
 
     if (currentConversationDeleted && conversationId) {
       const currentIsTemporary = temporaryIdSet.has(conversationId);
@@ -131,16 +160,17 @@ export function Sessions({ handleConversationCardClick }: SessionProps) {
     }
     exitSelectionMode();
   }, [
-    selectedIds,
+    visibleSelectedIds,
     conversationId,
     conversationList,
     setConversationBoth,
     removeTemporaryConversation,
     removeSessions,
+    removeStreamSessions,
     exitSelectionMode,
   ]);
 
-  const selectedCount = useMemo(() => selectedIds.size, [selectedIds]);
+  const selectedCount = visibleSelectedIds.length;
 
   const { id } = useParams();
   const { showEmbedModal, hideEmbedModal, embedVisible, beta } =
@@ -219,11 +249,8 @@ export function Sessions({ handleConversationCardClick }: SessionProps) {
       <div className="flex justify-between items-center mb-4 pt-10">
         <div className="flex items-center gap-3">
           <span className="text-base font-bold">{t('chat.conversations')}</span>
-          <data
-            className="text-text-secondary text-xs"
-            value={conversationList.length}
-          >
-            {conversationList.length}
+          <data className="text-text-secondary text-xs" value={total}>
+            {total}
           </data>
         </div>
 
@@ -297,7 +324,7 @@ export function Sessions({ handleConversationCardClick }: SessionProps) {
         ></SearchInput>
       </div>
 
-      <div className="flex-1 overflow-auto">
+      <div className="flex-1 overflow-auto" onScroll={handleScroll}>
         {selectionMode ? (
           <ul className="space-y-2" role="listbox" aria-multiselectable>
             {conversationList.map((x) => (
@@ -348,6 +375,9 @@ export function Sessions({ handleConversationCardClick }: SessionProps) {
                     removeTemporaryConversation={removeTemporaryConversation}
                   >
                     <MoreButton
+                      className={cn(
+                        conversationId === x.id ? 'block' : 'hidden',
+                      )}
                       data-testid="chat-detail-session-actions"
                       data-session-id={x.id}
                     ></MoreButton>
@@ -356,6 +386,13 @@ export function Sessions({ handleConversationCardClick }: SessionProps) {
               ))}
             </ul>
           </nav>
+        )}
+        {loadingMore && (
+          <LucideLoader2
+            className="mx-auto size-4 animate-spin"
+            role="status"
+            aria-label={t('common.loading')}
+          />
         )}
       </div>
     </aside>

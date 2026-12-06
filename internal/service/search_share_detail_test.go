@@ -17,11 +17,12 @@
 package service
 
 import (
-	"strings"
+	"errors"
 	"testing"
 
 	"ragflow/internal/dao"
 	"ragflow/internal/entity"
+	"ragflow/internal/permission"
 )
 
 func setupSearchShareServiceDB(t *testing.T) {
@@ -77,7 +78,8 @@ func TestSearchServiceGetSearchShareDetail(t *testing.T) {
 		t.Fatalf("failed to create search: %v", err)
 	}
 
-	detail, err := NewSearchService().GetSearchShareDetail("tenant-1", "search-1")
+	ctx := serviceTestContext(t, "tenant-1", "tenant-1")
+	detail, err := NewSearchService().GetSearchShareDetail(ctx, "search-1")
 	if err != nil {
 		t.Fatalf("GetSearchShareDetail failed: %v", err)
 	}
@@ -144,11 +146,12 @@ func TestSearchServiceGetSearchShareDetailRejectsUnauthorizedUser(t *testing.T) 
 		t.Fatalf("failed to create search: %v", err)
 	}
 
-	_, err := NewSearchService().GetSearchShareDetail("user-2", "search-1")
+	ctx := serviceTestContext(t, "user-2", "tenant-1", "tenant-1")
+	_, err := NewSearchService().GetSearchShareDetail(ctx, "search-1")
 	if err == nil {
 		t.Fatal("expected permission error")
 	}
-	if !strings.Contains(err.Error(), "has no permission") {
+	if !errors.Is(err, permission.ErrPermissionDenied) {
 		t.Fatalf("err = %v, want permission error", err)
 	}
 }
