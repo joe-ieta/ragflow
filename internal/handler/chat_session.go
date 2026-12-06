@@ -17,15 +17,19 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"ragflow/internal/common"
+	"strconv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 
+	"ragflow/internal/dao"
 	"ragflow/internal/service"
 )
 
@@ -43,6 +47,21 @@ func NewChatSessionHandler(chatSessionService *service.ChatSessionService, userS
 	}
 }
 
+func sessionHistoryQuery(c *gin.Context) (dao.ConversationHistoryOptions, error) {
+	var options dao.ConversationHistoryOptions
+	for name, target := range map[string]*bool{
+		"include_reference": &options.IncludeReference,
+		"include_prompt":    &options.IncludePrompt,
+	} {
+		value, err := strconv.ParseBool(c.DefaultQuery(name, "false"))
+		if err != nil {
+			return options, fmt.Errorf("%s must be a boolean", name)
+		}
+		*target = value
+	}
+	return options, nil
+}
+
 // ListChatSessions list chat sessions for a dialog
 // @Summary List Chat Sessions
 // @Description Get list of chat sessions for a specific dialog
@@ -53,72 +72,88 @@ func NewChatSessionHandler(chatSessionService *service.ChatSessionService, userS
 // @Success 200 {object} service.ListChatSessionsResponse
 // @Router /api/v1/chats/<chat_id>/sessions [get]
 func (h *ChatSessionHandler) ListChatSessions(c *gin.Context) {
-	user, errorCode, errorMessage := GetUser(c)
-	if errorCode != common.CodeSuccess {
-		jsonError(c, errorCode, errorMessage)
-		return
-	}
-	userID := user.ID
-
 	// Get chat_id from query parameter
 	chatID := c.Param("chat_id")
 	if chatID == "" {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"code":    400,
-			"message": "chat_id is required",
-		})
+		common.Respond(c, http.StatusBadRequest, 400, nil, "chat_id is required")
 		return
 	}
+
+	page, pageSize, err := common.ParsePagination(c.Request.URL.Query())
+	if err != nil {
+		common.RespondError(c, common.CodeArgumentError, err.Error())
+		return
+	}
+
+	// `sort` supersedes the older pair, so a request it can order is not rejected
+	// for the spelling of an `orderby` that will not be read.
+	sortTerms := sortTermsFromQuery(c)
+	orderby := "create_time"
+	if queryOrderby := c.Query("orderby"); queryOrderby != "" {
+		switch queryOrderby {
+		case "create_time", "update_time", "name":
+			orderby = queryOrderby
+		default:
+			if len(sortTerms) == 0 {
+				common.RespondError(c, common.CodeArgumentError, fmt.Sprintf("invalid orderby field: %s", queryOrderby))
+				return
+			}
+		}
+	}
+
+	desc := true
+	if descStr := c.Query("desc"); descStr != "" {
+		desc = !strings.EqualFold(descStr, "false")
+	}
+	terms := orderTerms(sortTerms, orderby, desc)
 
 	// Call service to list chat sessions
-	result, err := h.chatSessionService.ListChatSessions(userID, chatID)
+	ctx := c.Request.Context()
+	includeHistory := c.DefaultQuery("include_history", "true")
+	options, err := sessionHistoryQuery(c)
 	if err != nil {
-		// Check if it's an authorization error
-		if err.Error() == "Only owner of dialog authorized for this operation" {
-			c.JSON(http.StatusForbidden, gin.H{
-				"code":    403,
-				"data":    false,
-				"message": err.Error(),
-			})
+		common.RespondError(c, common.CodeArgumentError, err.Error())
+		return
+	}
+	options.NoHistory = includeHistory == "false" || includeHistory == "False"
+	result, err := h.chatSessionService.ListChatSessions(ctx, chatID, c.Query("id"), c.Query("name"), c.Query("user_id"), terms, page, pageSize, options)
+	if err != nil {
+		if respondPermissionErrorIf(c, err, true) {
 			return
 		}
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"code":    500,
-			"message": err.Error(),
-		})
+		common.Respond(c, http.StatusInternalServerError, 500, nil, err.Error())
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"code":    0,
-		"data":    result.Sessions,
-		"message": "success",
-	})
+	common.RespondSuccessList(c, result.Sessions, "success", result.Total)
 }
 
 type ChatCompletionsRequest struct {
-	ChatID                 string                   `json:"chat_id,omitempty"`
-	SessionID              string                   `json:"session_id,omitempty"`
-	ConversationID         string                   `json:"conversation_id,omitempty"`
-	Messages               []map[string]interface{} `json:"messages,omitempty"`
-	Question               string                   `json:"question,omitempty"`
-	Files                  []interface{}            `json:"files,omitempty"`
-	LLMID                  string                   `json:"llm_id,omitempty"`
-	PassAllHistoryMessages *bool                    `json:"pass_all_history_messages,omitempty"`
-	PassAllHistory         *bool                    `json:"pass_all_history,omitempty"`
-	Legacy                 bool                     `json:"legacy,omitempty"`
-	Stream                 *bool                    `json:"stream"`
-	Temperature            *float64                 `json:"temperature,omitempty"`
-	TopP                   *float64                 `json:"top_p,omitempty"`
-	FrequencyPenalty       *float64                 `json:"frequency_penalty,omitempty"`
-	PresencePenalty        *float64                 `json:"presence_penalty,omitempty"`
-	MaxTokens              *int                     `json:"max_tokens,omitempty"`
+	ChatID           string                   `json:"chat_id,omitempty"`
+	SessionID        string                   `json:"session_id,omitempty"`
+	ConversationID   string                   `json:"conversation_id,omitempty"`
+	Messages         []map[string]interface{} `json:"messages,omitempty"`
+	Question         string                   `json:"question,omitempty"`
+	Query            string                   `json:"query,omitempty"`
+	Files            []interface{}            `json:"files,omitempty"`
+	LLMID            string                   `json:"llm_id,omitempty"`
+	Legacy           bool                     `json:"legacy,omitempty"`
+	Stream           *bool                    `json:"stream"`
+	Thinking         string                   `json:"thinking"`
+	Temperature      *float64                 `json:"temperature,omitempty"`
+	TopP             *float64                 `json:"top_p,omitempty"`
+	FrequencyPenalty *float64                 `json:"frequency_penalty,omitempty"`
+	PresencePenalty  *float64                 `json:"presence_penalty,omitempty"`
+	MaxTokens        *int                     `json:"max_tokens,omitempty"`
+
+	StoreHistoryMessages *bool `json:"store_history_messages,omitempty"`
 }
 
 // ChatCompletions chat completion
 // @Summary Chat Completion
 // @Description Send messages to the chat model and get a response.
 // @Description Default is streaming (text/event-stream); set stream:false for JSON.
+// @Description Set store_history_messages:false to use the full messages payload without storing history. No other explicit value is supported.
 // @Tags chat_session
 // @Accept json
 // @Produce json, text/event-stream
@@ -127,28 +162,29 @@ type ChatCompletionsRequest struct {
 // @Success 200 {string} text/event-stream "Streaming SSE response"
 // @Router /api/v1/chat/completions [post]
 func (h *ChatSessionHandler) ChatCompletions(c *gin.Context) {
-	user, errorCode, errorMessage := GetUser(c)
-	if errorCode != common.CodeSuccess {
-		jsonError(c, errorCode, errorMessage)
-		return
-	}
-	userID := user.ID
-
 	var rawBody map[string]interface{}
 	if err := c.ShouldBindJSON(&rawBody); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": err.Error()})
+		common.RespondError(c, common.CodeBadRequest, err.Error())
+		return
+	}
+	if _, err := service.ResolveStoreHistoryMessages(rawBody); err != nil {
+		common.RespondError(c, common.CodeBadRequest, err.Error())
 		return
 	}
 
 	var req ChatCompletionsRequest
 	b, err := json.Marshal(rawBody)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": err.Error()})
+		common.RespondError(c, common.CodeBadRequest, err.Error())
 		return
 	}
-	if err := json.Unmarshal(b, &req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "message": err.Error()})
+	if err = json.Unmarshal(b, &req); err != nil {
+		common.RespondError(c, common.CodeBadRequest, err.Error())
 		return
+	}
+
+	if req.Question == "" {
+		req.Question = req.Query
 	}
 
 	// Normalize session_id / conversation_id
@@ -159,6 +195,15 @@ func (h *ChatSessionHandler) ChatCompletions(c *gin.Context) {
 
 	// Build generation config
 	genConfig := make(map[string]interface{})
+	if req.Thinking != "" {
+		switch req.Thinking {
+		case "enabled":
+			genConfig["thinking"] = true
+		case "disabled":
+			genConfig["thinking"] = false
+		case "", "default":
+		}
+	}
 	if req.Temperature != nil {
 		genConfig["temperature"] = *req.Temperature
 	}
@@ -172,25 +217,19 @@ func (h *ChatSessionHandler) ChatCompletions(c *gin.Context) {
 		genConfig["presence_penalty"] = *req.PresencePenalty
 	}
 	if req.MaxTokens != nil {
+		if *req.MaxTokens <= 0 {
+			common.RespondError(c, common.CodeBadRequest, "`max_tokens` must be greater than 0.")
+			return
+		}
 		genConfig["max_tokens"] = *req.MaxTokens
-	}
-
-	// Resolve pass_all_history from either alias
-	passAllHistory := false
-	if req.PassAllHistory != nil {
-		passAllHistory = *req.PassAllHistory
-	}
-	if req.PassAllHistoryMessages != nil {
-		passAllHistory = *req.PassAllHistoryMessages
 	}
 
 	// Remove known keys from rawBody; what remains is passthrough kwargs
 	knownKeys := []string{
 		"chat_id", "session_id", "conversation_id",
-		"messages", "question", "files",
+		"messages", "question", "query", "files",
 		"llm_id",
-		"pass_all_history_messages", "pass_all_history",
-		"legacy", "stream",
+		"legacy", "stream", "thinking",
 		"temperature", "top_p", "frequency_penalty", "presence_penalty", "max_tokens",
 	}
 	for _, key := range knownKeys {
@@ -205,93 +244,95 @@ func (h *ChatSessionHandler) ChatCompletions(c *gin.Context) {
 	}
 
 	if streamMode {
-		disableWriteDeadlineForSSE(c)
+		clearResponseWriteDeadline(c)
 		c.Header("Content-Type", "text/event-stream")
 		c.Header("Cache-Control", "no-cache")
 		c.Header("Connection", "keep-alive")
 		c.Header("X-Accel-Buffering", "no")
 
+		ctx, cancel := context.WithCancel(c.Request.Context())
+		defer cancel()
+
 		streamChan := make(chan string, 32)
-		reqCtx := c.Request.Context()
 		go func() {
 			defer close(streamChan)
 			_, _ = h.chatSessionService.ChatCompletions(
-				reqCtx, userID,
+				ctx,
 				req.ChatID, sessionID,
 				req.Messages, req.Question, req.Files,
 				req.LLMID, genConfig, kwargs,
-				passAllHistory, req.Legacy,
+				req.Legacy,
 				true, streamChan,
 			)
 		}()
 
 		c.Stream(func(w io.Writer) bool {
-			data, ok := <-streamChan
-			if !ok {
+			select {
+			case <-ctx.Done():
 				return false
+			case data, ok := <-streamChan:
+				if !ok {
+					return false
+				}
+				_, err := c.Writer.Write([]byte(data))
+				return err == nil
 			}
-			c.Writer.Write([]byte(data))
-			return true
 		})
 	} else {
-		result, err := h.chatSessionService.ChatCompletions(
-			c.Request.Context(), userID,
+		// The non-stream path computes the whole answer before its first
+		// (and only) write. Agentic runs can take minutes — well past the
+		// server's http.Server.WriteTimeout, which starts when the request
+		// headers are read and is not reset by later writes. Clear the write
+		// deadline so the final JSON write is not aborted with
+		// "write tcp ... i/o timeout" after a long agent run.
+		clearResponseWriteDeadline(c)
+		var result map[string]interface{}
+		result, err = h.chatSessionService.ChatCompletions(
+			c.Request.Context(),
 			req.ChatID, sessionID,
 			req.Messages, req.Question, req.Files,
 			req.LLMID, genConfig, kwargs,
-			passAllHistory, req.Legacy,
+			req.Legacy,
 			false, nil,
 		)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"code":    500,
-				"message": err.Error(),
-			})
+			var codedErr *common.CodedError
+			if errors.As(err, &codedErr) {
+				common.RespondError(c, codedErr.Code, codedErr.Message)
+				return
+			}
+			common.Respond(c, http.StatusInternalServerError, 500, nil, err.Error())
 			return
 		}
-		c.JSON(http.StatusOK, gin.H{
-			"code":    0,
-			"data":    result,
-			"message": "",
-		})
+		common.RespondSuccess(c, result, "")
 	}
 }
 
 func (h *ChatSessionHandler) GetSession(c *gin.Context) {
-	user, errorCode, errorMessage := GetUser(c)
-	if errorCode != common.CodeSuccess {
-		jsonError(c, errorCode, errorMessage)
-		return
-	}
-
-	userID := user.ID
 	chatID, sessionID := c.Param("chat_id"), c.Param("session_id")
 
-	result, code, err := h.chatSessionService.GetSession(userID, chatID, sessionID)
+	ctx := c.Request.Context()
+	options, err := sessionHistoryQuery(c)
 	if err != nil {
-		jsonError(c, code, err.Error())
+		common.RespondError(c, common.CodeArgumentError, err.Error())
 		return
 	}
-	jsonResponse(c, common.CodeSuccess, result, "success")
+	result, code, err := h.chatSessionService.GetSession(ctx, chatID, sessionID, options)
+	if err != nil {
+		if respondPermissionErrorIf(c, err, true) {
+			return
+		}
+		common.RespondError(c, code, err.Error())
+		return
+	}
+	common.RespondSuccess(c, result, "success")
 }
 
 // CreateSession create a session in a dialog
 func (h *ChatSessionHandler) CreateSession(c *gin.Context) {
-	user, errorCode, errorMessage := GetUser(c)
-	if errorCode != common.CodeSuccess {
-		jsonError(c, errorCode, errorMessage)
-		return
-	}
-
-	userID := strings.TrimSpace(user.ID)
-	if userID == "" {
-		jsonError(c, common.CodeBadRequest, "user_id is required")
-		return
-	}
-
 	chatID := strings.TrimSpace(c.Param("chat_id"))
 	if chatID == "" {
-		jsonError(c, common.CodeBadRequest, "chat_id is required")
+		common.RespondError(c, common.CodeBadRequest, "chat_id is required")
 		return
 	}
 
@@ -300,7 +341,8 @@ func (h *ChatSessionHandler) CreateSession(c *gin.Context) {
 		if errors.Is(err, io.EOF) {
 			req = map[string]interface{}{}
 		} else {
-			jsonError(c, common.CodeArgumentError, err.Error())
+			// Mirror Python's malformed-JSON contract message.
+			common.RespondError(c, common.CodeArgumentError, "Malformed JSON syntax: Missing commas/brackets or invalid encoding")
 			return
 		}
 	}
@@ -308,36 +350,24 @@ func (h *ChatSessionHandler) CreateSession(c *gin.Context) {
 		req = map[string]interface{}{}
 	}
 
-	result, code, err := h.chatSessionService.CreateSession(userID, chatID, req)
+	ctx := c.Request.Context()
+	result, code, err := h.chatSessionService.CreateSession(ctx, chatID, req)
 	if err != nil {
-		if code == common.CodeAuthenticationError {
-			jsonResponse(c, code, false, err.Error())
+		if respondPermissionErrorIf(c, err, true) {
 			return
 		}
-		jsonError(c, code, err.Error())
+		common.RespondError(c, code, err.Error())
 		return
 	}
 
-	jsonResponse(c, common.CodeSuccess, result, "success")
+	common.RespondSuccess(c, result, "success")
 }
 
 // DeleteSessions delete a session in a dialog
 func (h *ChatSessionHandler) DeleteSessions(c *gin.Context) {
-	user, errorCode, errorMessage := GetUser(c)
-	if errorCode != common.CodeSuccess {
-		jsonError(c, errorCode, errorMessage)
-		return
-	}
-
 	chatID := strings.TrimSpace(c.Param("chat_id"))
 	if chatID == "" {
-		jsonError(c, common.CodeBadRequest, "chat_id is required")
-		return
-	}
-
-	userID := strings.TrimSpace(user.ID)
-	if userID == "" {
-		jsonError(c, common.CodeBadRequest, "user_id is required")
+		common.RespondError(c, common.CodeBadRequest, "chat_id is required")
 		return
 	}
 
@@ -346,7 +376,8 @@ func (h *ChatSessionHandler) DeleteSessions(c *gin.Context) {
 		if errors.Is(err, io.EOF) {
 			req = map[string]interface{}{}
 		} else {
-			jsonError(c, common.CodeArgumentError, err.Error())
+			// Mirror Python's malformed-JSON contract message.
+			common.RespondError(c, common.CodeArgumentError, "Malformed JSON syntax: Missing commas/brackets or invalid encoding")
 			return
 		}
 	}
@@ -354,104 +385,80 @@ func (h *ChatSessionHandler) DeleteSessions(c *gin.Context) {
 		req = map[string]interface{}{}
 	}
 
-	result, message, code, err := h.chatSessionService.DeleteSessions(userID, chatID, req)
+	ctx := c.Request.Context()
+	result, message, code, err := h.chatSessionService.DeleteSessions(ctx, chatID, req)
 	if err != nil {
-		if code == common.CodeAuthenticationError {
-			jsonResponse(c, code, false, err.Error())
+		if respondPermissionErrorIf(c, err, true) {
 			return
 		}
-		jsonError(c, code, err.Error())
+		common.RespondError(c, code, err.Error())
 		return
 	}
 
-	jsonResponse(c, common.CodeSuccess, result, message)
+	common.RespondSuccess(c, result, message)
 }
 
 func (h *ChatSessionHandler) UpdateSession(c *gin.Context) {
-	user, errorCode, errorMessage := GetUser(c)
-	if errorCode != common.CodeSuccess {
-		jsonError(c, errorCode, errorMessage)
-		return
-	}
-
-	userID := user.ID
 	chatID, sessionID := c.Param("chat_id"), c.Param("session_id")
 
+	// An empty payload is a valid no-op (mirrors Python's update_session).
 	req := map[string]any{}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		if errors.Is(err, io.EOF) {
-			jsonError(c, common.CodeArgumentError, "Request body cannot be empty")
-			return
-		}
-		jsonError(c, common.CodeArgumentError, "Invalid request: "+err.Error())
-		return
-	}
-	if len(req) == 0 {
-		jsonError(c, common.CodeArgumentError, "Request body cannot be empty")
+	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+		common.RespondError(c, common.CodeArgumentError, "Invalid request: "+err.Error())
 		return
 	}
 
-	result, code, err := h.chatSessionService.UpdateSession(userID, chatID, sessionID, req)
+	ctx := c.Request.Context()
+	result, code, err := h.chatSessionService.UpdateSession(ctx, chatID, sessionID, req)
 	if err != nil {
-		jsonError(c, code, err.Error())
+		if respondPermissionErrorIf(c, err, true) {
+			return
+		}
+		common.RespondError(c, code, err.Error())
 		return
 	}
-	jsonResponse(c, common.CodeSuccess, result, "success")
+	common.RespondSuccess(c, result, "success")
 }
 
 func (h *ChatSessionHandler) DeleteSessionMessage(c *gin.Context) {
-	user, errorCode, errorMessage := GetUser(c)
-	if errorCode != common.CodeSuccess {
-		jsonError(c, errorCode, errorMessage)
-		return
-	}
-	userID := user.ID
 	chatID, sessionID, msgID := c.Param("chat_id"), c.Param("session_id"), c.Param("msg_id")
 
-	result, code, err := h.chatSessionService.DeleteSessionMessage(userID, chatID, sessionID, msgID)
+	ctx := c.Request.Context()
+	result, code, err := h.chatSessionService.DeleteSessionMessage(ctx, chatID, sessionID, msgID)
 	if err != nil {
-		if code == common.CodeAuthenticationError {
-			jsonResponse(c, code, false, err.Error())
+		if respondPermissionErrorIf(c, err, true) {
 			return
 		}
-		jsonError(c, code, err.Error())
+		common.RespondError(c, code, err.Error())
 		return
 	}
-	jsonResponse(c, common.CodeSuccess, result, "success")
+	common.RespondSuccess(c, result, "success")
 }
 
 func (h *ChatSessionHandler) UpdateMessageFeedback(c *gin.Context) {
-	user, errorCode, errorMessage := GetUser(c)
-	if errorCode != common.CodeSuccess {
-		jsonError(c, errorCode, errorMessage)
-		return
-	}
-
-	userID := user.ID
 	chatID, sessionID, msgID := c.Param("chat_id"), c.Param("session_id"), c.Param("msg_id")
 
 	req := map[string]interface{}{}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		if errors.Is(err, io.EOF) {
-			jsonError(c, common.CodeArgumentError, "Request body cannot be empty")
+			common.RespondError(c, common.CodeArgumentError, "Request body cannot be empty")
 			return
 		}
-		jsonError(c, common.CodeArgumentError, "Invalid request: "+err.Error())
+		common.RespondError(c, common.CodeArgumentError, "Invalid request: "+err.Error())
 		return
 	}
 	if len(req) == 0 {
-		jsonError(c, common.CodeArgumentError, "Request body cannot be empty")
+		common.RespondError(c, common.CodeArgumentError, "Request body cannot be empty")
 		return
 	}
 
-	result, code, err := h.chatSessionService.UpdateMessageFeedback(c.Request.Context(), userID, chatID, sessionID, msgID, req)
+	result, code, err := h.chatSessionService.UpdateMessageFeedback(c.Request.Context(), chatID, sessionID, msgID, req)
 	if err != nil {
-		if code == common.CodeAuthenticationError {
-			jsonResponse(c, code, false, err.Error())
+		if respondPermissionErrorIf(c, err, true) {
 			return
 		}
-		jsonError(c, code, err.Error())
+		common.RespondError(c, code, err.Error())
 		return
 	}
-	jsonResponse(c, common.CodeSuccess, result, "success")
+	common.RespondSuccess(c, result, "success")
 }

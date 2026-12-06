@@ -25,6 +25,10 @@ import (
 	"io"
 	"net/http"
 	"strings"
+
+	"ragflow/internal/common"
+
+	"go.uber.org/zap"
 )
 
 type PaddleOCRLocalModel struct {
@@ -36,7 +40,7 @@ func NewPaddleOCRLocalModel(baseURL map[string]string, urlSuffix URLSuffix) *Pad
 		baseModel: BaseModel{
 			BaseURL:    baseURL,
 			URLSuffix:  urlSuffix,
-			httpClient: NewDriverHTTPClient(),
+			httpClient: common.GetSchemeSafeHTTPClient(),
 		},
 	}
 }
@@ -46,67 +50,53 @@ func (p *PaddleOCRLocalModel) NewInstance(baseURL map[string]string) ModelDriver
 }
 
 func (p *PaddleOCRLocalModel) Name() string {
-	return "paddleocr"
+	return "paddleocr.local"
 }
 
-func (p *PaddleOCRLocalModel) ChatWithMessages(modelName string, messages []Message, apiConfig *APIConfig, chatModelConfig *ChatConfig) (*ChatResponse, error) {
-	return nil, fmt.Errorf("%s no such method", p.Name())
+func (p *PaddleOCRLocalModel) ChatWithMessages(ctx context.Context, modelName string, messages []Message, apiConfig *APIConfig, chatModelConfig *ChatConfig, modelUsage *common.ModelUsage) (*ChatResponse, error) {
+	return nil, fmt.Errorf("%s: no such method: ChatWithMessages", p.Name())
 }
 
-func (p *PaddleOCRLocalModel) ChatStreamlyWithSender(modelName string, messages []Message, apiConfig *APIConfig, modelConfig *ChatConfig, sender func(*string, *string) error) error {
-	return fmt.Errorf("%s no such method", p.Name())
+func (p *PaddleOCRLocalModel) ChatStreamlyWithSender(ctx context.Context, modelName string, messages []Message, apiConfig *APIConfig, modelConfig *ChatConfig, modelUsage *common.ModelUsage, sender func(*string, *string) error) error {
+	return fmt.Errorf("%s: no such method: ChatStreamlyWithSender", p.Name())
 }
 
-func (p *PaddleOCRLocalModel) Embed(modelName *string, texts []string, apiConfig *APIConfig, embeddingConfig *EmbeddingConfig) ([]EmbeddingData, error) {
-	return nil, fmt.Errorf("%s no such method", p.Name())
+func (p *PaddleOCRLocalModel) Embed(ctx context.Context, modelName *string, request EmbedRequest, apiConfig *APIConfig, embeddingConfig *EmbeddingConfig, modelUsage *common.ModelUsage) ([]EmbeddingData, error) {
+	return nil, fmt.Errorf("%s: no such method: Embed", p.Name())
 }
 
-func (p *PaddleOCRLocalModel) Rerank(modelName *string, query string, documents []string, apiConfig *APIConfig, rerankConfig *RerankConfig) (*RerankResponse, error) {
-	return nil, fmt.Errorf("%s no such method", p.Name())
+func (p *PaddleOCRLocalModel) Rerank(ctx context.Context, modelName *string, request RerankRequest, apiConfig *APIConfig, rerankConfig *RerankConfig, modelUsage *common.ModelUsage) (*RerankResponse, error) {
+	return nil, fmt.Errorf("%s: no such method: Rerank", p.Name())
 }
 
-func (p *PaddleOCRLocalModel) TranscribeAudio(modelName *string, file *string, apiConfig *APIConfig, asrConfig *ASRConfig) (*ASRResponse, error) {
-	return nil, fmt.Errorf("%s no such method", p.Name())
+func (p *PaddleOCRLocalModel) TranscribeAudio(ctx context.Context, modelName *string, file *string, apiConfig *APIConfig, asrConfig *ASRConfig, modelUsage *common.ModelUsage) (*ASRResponse, error) {
+	return nil, fmt.Errorf("%s: no such method: TranscribeAudio", p.Name())
 }
 
-func (p *PaddleOCRLocalModel) TranscribeAudioWithSender(modelName *string, file *string, apiConfig *APIConfig, asrConfig *ASRConfig, sender func(*string, *string) error) error {
-	return fmt.Errorf("%s no such method", p.Name())
+func (p *PaddleOCRLocalModel) TranscribeAudioWithSender(ctx context.Context, modelName *string, file *string, apiConfig *APIConfig, asrConfig *ASRConfig, modelUsage *common.ModelUsage, sender func(*string, *string) error) error {
+	return fmt.Errorf("%s: no such method: TranscribeAudioWithSender", p.Name())
 }
 
-func (p *PaddleOCRLocalModel) AudioSpeech(modelName *string, audioContent *string, apiConfig *APIConfig, ttsConfig *TTSConfig) (*TTSResponse, error) {
-	return nil, fmt.Errorf("%s no such method", p.Name())
+func (p *PaddleOCRLocalModel) AudioSpeech(ctx context.Context, modelName *string, audioContent *string, apiConfig *APIConfig, ttsConfig *TTSConfig, modelUsage *common.ModelUsage) (*TTSResponse, error) {
+	return nil, fmt.Errorf("%s: no such method: AudioSpeech", p.Name())
 }
 
-func (p *PaddleOCRLocalModel) AudioSpeechWithSender(modelName *string, audioContent *string, apiConfig *APIConfig, ttsConfig *TTSConfig, sender func(*string, *string) error) error {
-	return fmt.Errorf("%s no such method", p.Name())
+func (p *PaddleOCRLocalModel) AudioSpeechWithSender(ctx context.Context, modelName *string, audioContent *string, apiConfig *APIConfig, ttsConfig *TTSConfig, modelUsage *common.ModelUsage, sender func(*string, *string) error) error {
+	return fmt.Errorf("%s: no such method: AudioSpeechWithSender", p.Name())
 }
 
-// For different model, paddleOCR have different url_suffix:
-// e.g.PaddleOCR-VL: /layout-parsing   |   PP-OCRv5: /ocr
-// We select `PaddleOCR-VL` here
-type paddleLocalOCRResponse struct {
-	LogId     string `json:"logId"`
-	ErrorCode int    `json:"errorCode"`
-	ErrorMsg  string `json:"errorMsg"`
-	Result    struct {
-		LayoutParsingResults []struct {
-			Markdown struct {
-				Text string `json:"text"`
-			} `json:"markdown"`
-		} `json:"layoutParsingResults"`
-	} `json:"result"`
-}
-
-func (p *PaddleOCRLocalModel) OCRFile(modelName *string, content []byte, fileURL *string, apiConfig *APIConfig, ocrConfig *OCRConfig) (*OCRFileResponse, error) {
+func (p *PaddleOCRLocalModel) OCRFile(ctx context.Context, modelName *string, content []byte, fileURL *string, apiConfig *APIConfig, ocrConfig *OCRConfig, modelUsage *common.ModelUsage) (*OCRFileResponse, error) {
 	if len(content) == 0 {
 		return nil, fmt.Errorf("local PaddleOCR requires file content, but content is empty")
 	}
 
-	resolvedBaseURL, err := p.baseModel.GetBaseURL(apiConfig)
+	algorithm := paddleOCRAlgorithm(ocrConfig, apiConfig)
+	apiConfig = paddleOCRResolvedAPIConfig(apiConfig)
+
+	url, err := p.baseModel.EndpointURL(apiConfig, p.baseModel.URLSuffix.OCR)
 	if err != nil {
 		return nil, err
 	}
-	url := fmt.Sprintf("%s/%s", resolvedBaseURL, p.baseModel.URLSuffix.OCR)
 
 	base64Str := base64.StdEncoding.EncodeToString(content)
 
@@ -120,8 +110,11 @@ func (p *PaddleOCRLocalModel) OCRFile(modelName *string, content []byte, fileURL
 	}
 
 	reqData := map[string]interface{}{
-		"file":     base64Str,
-		"fileType": fileType,
+		"file":                      base64Str,
+		"fileType":                  fileType,
+		"algorithm":                 algorithm,
+		"useDocOrientationClassify": false,
+		"useDocUnwarping":           false,
 	}
 
 	jsonData, err := json.Marshal(reqData)
@@ -129,7 +122,7 @@ func (p *PaddleOCRLocalModel) OCRFile(modelName *string, content []byte, fileURL
 		return nil, fmt.Errorf("failed to marshal local PaddleOCR request: %w", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), longOpCallTimeout)
+	ctx, cancel := context.WithTimeout(ctx, longOpCallTimeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewBuffer(jsonData))
@@ -138,66 +131,104 @@ func (p *PaddleOCRLocalModel) OCRFile(modelName *string, content []byte, fileURL
 	}
 
 	req.Header.Set("Content-Type", "application/json")
+	if auth := BearerAuth(apiConfig); auth != "" {
+		req.Header.Set("Authorization", auth)
+	}
+
+	common.Info("paddleocr local submit: sending",
+		zap.String("driver", p.Name()),
+		zap.String("url", url),
+		zap.String("model", *modelName),
+		zap.String("algorithm", algorithm),
+		zap.Int("content_bytes", len(content)))
 
 	resp, err := p.baseModel.httpClient.Do(req)
 	if err != nil {
+		common.Error("paddleocr local submit: request failed",
+			err,
+			zap.String("driver", p.Name()),
+			zap.String("url", url))
 		return nil, fmt.Errorf("failed to send request to local PaddleOCR: %w", err)
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		errBody := readErrorBody(resp.Body)
+		common.Error("paddleocr local submit: non-200",
+			fmt.Errorf("status %d", resp.StatusCode),
+			zap.String("driver", p.Name()),
+			zap.String("url", url),
+			zap.Int("status", resp.StatusCode),
+			zap.String("body", errBody))
+		return nil, fmt.Errorf("local PaddleOCR failed with status %d: %s", resp.StatusCode, errBody)
+	}
 
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read response body: %w", err)
 	}
 
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("local PaddleOCR failed with status %d: %s", resp.StatusCode, string(respBody))
+	response, err := parsePaddleOCRResultBody(respBody)
+	if err != nil {
+		common.Error("paddleocr local result: parse failed", err,
+			zap.String("driver", p.Name()), zap.String("url", url),
+			zap.Int("body_bytes", len(respBody)))
+		return nil, fmt.Errorf("local PaddleOCR result: %w", err)
+	}
+	if len(response.Warnings) > 0 {
+		common.Warn("paddleocr local result: partial failure", zap.String("driver", p.Name()), zap.Strings("warnings", response.Warnings))
+	}
+	common.Info("paddleocr local submit: ok", zap.String("driver", p.Name()), zap.String("url", url), zap.Int("status", resp.StatusCode))
+	return response, nil
+}
+
+func (p *PaddleOCRLocalModel) ParseFile(ctx context.Context, modelName *string, content []byte, url *string, apiConfig *APIConfig, parseFileConfig *ParseFileConfig, modelUsage *common.ModelUsage) (*ParseFileResponse, error) {
+	return nil, fmt.Errorf("%s: no such method: ParseFile", p.Name())
+}
+
+func (p *PaddleOCRLocalModel) ListModels(ctx context.Context, apiConfig *APIConfig) ([]ListModelResponse, error) {
+	provider := GetProviderManager().FindProvider(p.Name())
+	if provider == nil {
+		return nil, fmt.Errorf("provider '%s' not found", p.Name())
 	}
 
-	var ocrResp paddleLocalOCRResponse
-	if err := json.Unmarshal(respBody, &ocrResp); err != nil {
-		return nil, fmt.Errorf("failed to parse local PaddleOCR response: %w, raw: %s", err, string(respBody))
+	var modelList []ListModelResponse
+	for _, model := range provider.Models {
+		modelList = append(modelList, ListModelResponse{
+			Name:          model.Name,
+			ContextLength: model.ContextLength,
+			MaxOutput:     model.MaxOutput,
+			ModelTypes:    model.ModelTypes,
+			Thinking:      model.Thinking,
+			MaxDimension:  model.MaxDimension,
+			MaxBatchSize:  model.MaxBatchSize,
+			Dimensions:    model.Dimensions,
+		})
 	}
 
-	if ocrResp.ErrorCode != 0 {
-		return nil, fmt.Errorf("local PaddleOCR task failed: %s (errorCode: %d)", ocrResp.ErrorMsg, ocrResp.ErrorCode)
+	if len(modelList) == 0 {
+		return nil, fmt.Errorf("no models found for provider '%s'", p.Name())
 	}
 
-	var fullMarkdown strings.Builder
-	for _, layoutRes := range ocrResp.Result.LayoutParsingResults {
-		if layoutRes.Markdown.Text != "" {
-			fullMarkdown.WriteString(layoutRes.Markdown.Text)
-			fullMarkdown.WriteString("\n\n")
-		}
-	}
-
-	extractedText := strings.TrimSpace(fullMarkdown.String())
-
-	return &OCRFileResponse{
-		Text: &extractedText,
-	}, nil
+	return modelList, nil
 }
 
-func (p *PaddleOCRLocalModel) ParseFile(modelName *string, content []byte, url *string, apiConfig *APIConfig, parseFileConfig *ParseFileConfig) (*ParseFileResponse, error) {
-	return nil, fmt.Errorf("%s no such method", p.Name())
+func (p *PaddleOCRLocalModel) Balance(ctx context.Context, apiConfig *APIConfig) (map[string]interface{}, error) {
+	return nil, fmt.Errorf("%s: no such method: Balance", p.Name())
 }
 
-func (p *PaddleOCRLocalModel) ListModels(apiConfig *APIConfig) ([]ListModelResponse, error) {
-	return nil, fmt.Errorf("%s no such method", p.Name())
+func (p *PaddleOCRLocalModel) CheckConnection(ctx context.Context, apiConfig *APIConfig) error {
+	return fmt.Errorf("%s: no such method: CheckConnection", p.Name())
 }
 
-func (p *PaddleOCRLocalModel) Balance(apiConfig *APIConfig) (map[string]interface{}, error) {
-	return nil, fmt.Errorf("%s no such method", p.Name())
+func (p *PaddleOCRLocalModel) ListTasks(ctx context.Context, apiConfig *APIConfig) ([]ListTaskStatus, error) {
+	return nil, fmt.Errorf("%s: no such method: ListTasks", p.Name())
 }
 
-func (p *PaddleOCRLocalModel) CheckConnection(apiConfig *APIConfig) error {
-	return fmt.Errorf("%s no such method", p.Name())
+func (p *PaddleOCRLocalModel) ShowTask(ctx context.Context, taskID string, apiConfig *APIConfig) (*TaskResponse, error) {
+	return nil, fmt.Errorf("%s: no such method: ShowTask", p.Name())
 }
 
-func (p *PaddleOCRLocalModel) ListTasks(apiConfig *APIConfig) ([]ListTaskStatus, error) {
-	return nil, fmt.Errorf("%s no such method", p.Name())
-}
-
-func (p *PaddleOCRLocalModel) ShowTask(taskID string, apiConfig *APIConfig) (*TaskResponse, error) {
-	return nil, fmt.Errorf("%s no such method", p.Name())
+func (p *PaddleOCRLocalModel) Decide(ctx context.Context, modelName *string, request *DecideRequest, apiConfig *APIConfig, modelUsage *common.ModelUsage) (*DecideResponse, error) {
+	return nil, fmt.Errorf("%s: no such method: Decide", p.Name())
 }

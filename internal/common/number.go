@@ -16,7 +16,10 @@
 
 package common
 
-import "strconv"
+import (
+	"math"
+	"strconv"
+)
 
 // PyFloat64 is a float64 that serializes to JSON using the same format as Python's json.dumps.
 // Python uses the "shortest unique representation" algorithm (dtoa) for float64,
@@ -140,13 +143,49 @@ func PairwiseSum(xs []float64) float64 {
 	return xs[0]
 }
 
+// GetInt returns the int behind a value and whether it was a number at all.
+// Callers read values that come from config files, JSON decoding, or a document
+// engine row — the last two hand numbers back as int, int32, int64, float32 or
+// float64 depending on the encoder and the driver, so all of them are accepted.
 func GetInt(value interface{}) (int, bool) {
 	switch v := value.(type) {
 	case int:
 		return v, true
+	case int32:
+		return int(v), true
+	case int64:
+		return int(v), true
+	case float32:
+		return int(v), true
 	case float64:
 		return int(v), true
 	default:
 		return 0, false
 	}
+}
+
+// CoalesceInt returns *val if val is non-nil and positive; otherwise returns
+// defaultVal. It is useful for optional int parameters (e.g. pagination)
+// where nil or a value <= 0 means "use the default".
+func CoalesceInt(val *int, defaultVal int) int {
+	if val != nil && *val > 0 {
+		return *val
+	}
+	return defaultVal
+}
+
+// IsZeroVector reports whether every element of v is zero. An empty or nil
+// slice is considered a zero vector.
+func IsZeroVector(v []float64) bool {
+	for _, x := range v {
+		if x != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func AlmostEqual64(a, b float64) bool {
+	const epsilon = 1e-9
+	return math.Abs(a-b) <= epsilon
 }

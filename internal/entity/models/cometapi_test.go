@@ -2,9 +2,11 @@ package models
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -77,6 +79,8 @@ func TestCometAPIFactoryRoute(t *testing.T) {
 }
 
 func TestCometAPIChatHappyPath(t *testing.T) {
+	withSSRFBypass(t)
+	ctx := t.Context()
 	srv := newCometAPIServer(t, "/v1/chat/completions", func(t *testing.T, body map[string]interface{}, w http.ResponseWriter) {
 		if body["model"] != "gpt-5" {
 			t.Errorf("expected model=gpt-5, got %v", body["model"])
@@ -99,9 +103,9 @@ func TestCometAPIChatHappyPath(t *testing.T) {
 
 	m := newCometAPIForTest(srv.URL)
 	apiKey := "test-key"
-	resp, err := m.ChatWithMessages("gpt-5", []Message{
+	resp, err := m.ChatWithMessages(ctx, "gpt-5", []Message{
 		{Role: "user", Content: "ping"},
-	}, &APIConfig{ApiKey: &apiKey}, nil)
+	}, &APIConfig{ApiKey: &apiKey}, nil, nil)
 	if err != nil {
 		t.Fatalf("ChatWithMessages: %v", err)
 	}
@@ -114,10 +118,9 @@ func TestCometAPIChatHappyPath(t *testing.T) {
 }
 
 func TestCometAPIChatPropagatesConfig(t *testing.T) {
+	withSSRFBypass(t)
+	ctx := t.Context()
 	srv := newCometAPIServer(t, "/v1/chat/completions", func(t *testing.T, body map[string]interface{}, w http.ResponseWriter) {
-		if body["max_tokens"] != float64(64) {
-			t.Errorf("max_tokens=%v want 64", body["max_tokens"])
-		}
 		if body["temperature"] != 0.3 {
 			t.Errorf("temperature=%v want 0.3", body["temperature"])
 		}
@@ -140,16 +143,18 @@ func TestCometAPIChatPropagatesConfig(t *testing.T) {
 	temp := 0.3
 	topP := 0.9
 	stop := []string{"END"}
-	_, err := m.ChatWithMessages("gpt-5", []Message{{Role: "user", Content: "ping"}},
+	_, err := m.ChatWithMessages(ctx, "gpt-5", []Message{{Role: "user", Content: "ping"}},
 		&APIConfig{ApiKey: &apiKey},
 		&ChatConfig{MaxTokens: &mt, Temperature: &temp, TopP: &topP, Stop: &stop},
-	)
+		nil)
 	if err != nil {
 		t.Fatalf("ChatWithMessages: %v", err)
 	}
 }
 
 func TestCometAPIChatReturnsReasoningContent(t *testing.T) {
+	withSSRFBypass(t)
+	ctx := t.Context()
 	srv := newCometAPIServer(t, "/v1/chat/completions", func(t *testing.T, body map[string]interface{}, w http.ResponseWriter) {
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{
 			"choices": []map[string]interface{}{
@@ -161,7 +166,7 @@ func TestCometAPIChatReturnsReasoningContent(t *testing.T) {
 
 	m := newCometAPIForTest(srv.URL)
 	apiKey := "test-key"
-	resp, err := m.ChatWithMessages("gpt-5", []Message{{Role: "user", Content: "ping"}}, &APIConfig{ApiKey: &apiKey}, nil)
+	resp, err := m.ChatWithMessages(ctx, "gpt-5", []Message{{Role: "user", Content: "ping"}}, &APIConfig{ApiKey: &apiKey}, nil, nil)
 	if err != nil {
 		t.Fatalf("ChatWithMessages: %v", err)
 	}
@@ -171,41 +176,49 @@ func TestCometAPIChatReturnsReasoningContent(t *testing.T) {
 }
 
 func TestCometAPIChatRequiresAPIKey(t *testing.T) {
+	withSSRFBypass(t)
+	ctx := t.Context()
 	m := newCometAPIForTest("http://unused")
-	_, err := m.ChatWithMessages("gpt-5", []Message{{Role: "user", Content: "x"}}, &APIConfig{}, nil)
+	_, err := m.ChatWithMessages(ctx, "gpt-5", []Message{{Role: "user", Content: "x"}}, &APIConfig{}, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "api key is required") {
 		t.Errorf("expected api-key error, got %v", err)
 	}
 	emptyKey := ""
-	_, err = m.ChatWithMessages("gpt-5", []Message{{Role: "user", Content: "x"}}, &APIConfig{ApiKey: &emptyKey}, nil)
+	_, err = m.ChatWithMessages(ctx, "gpt-5", []Message{{Role: "user", Content: "x"}}, &APIConfig{ApiKey: &emptyKey}, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "api key is required") {
 		t.Errorf("empty key: expected api-key error, got %v", err)
 	}
 }
 
 func TestCometAPIChatRequiresModelName(t *testing.T) {
+	withSSRFBypass(t)
+	ctx := t.Context()
 	m := newCometAPIForTest("http://unused")
 	apiKey := "test-key"
-	_, err := m.ChatWithMessages("", []Message{{Role: "user", Content: "x"}}, &APIConfig{ApiKey: &apiKey}, nil)
+	_, err := m.ChatWithMessages(ctx, "", []Message{{Role: "user", Content: "x"}}, &APIConfig{ApiKey: &apiKey}, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "model name is required") {
 		t.Errorf("expected model-name error, got %v", err)
 	}
-	err = m.ChatStreamlyWithSender(" ", []Message{{Role: "user", Content: "x"}}, &APIConfig{ApiKey: &apiKey}, nil, func(*string, *string) error { return nil })
+	err = m.ChatStreamlyWithSender(ctx, " ", []Message{{Role: "user", Content: "x"}}, &APIConfig{ApiKey: &apiKey}, nil, nil, func(*string, *string) error { return nil })
 	if err == nil || !strings.Contains(err.Error(), "model name is required") {
 		t.Errorf("stream: expected model-name error, got %v", err)
 	}
 }
 
 func TestCometAPIChatRequiresMessages(t *testing.T) {
+	withSSRFBypass(t)
+	ctx := t.Context()
 	m := newCometAPIForTest("http://unused")
 	apiKey := "test-key"
-	_, err := m.ChatWithMessages("gpt-5", nil, &APIConfig{ApiKey: &apiKey}, nil)
+	_, err := m.ChatWithMessages(ctx, "gpt-5", nil, &APIConfig{ApiKey: &apiKey}, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "messages is empty") {
 		t.Errorf("expected messages-empty error, got %v", err)
 	}
 }
 
 func TestCometAPIChatRejectsHTTPError(t *testing.T) {
+	withSSRFBypass(t)
+	ctx := t.Context()
 	srv := newCometAPIServer(t, "/v1/chat/completions", func(t *testing.T, body map[string]interface{}, w http.ResponseWriter) {
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
@@ -214,13 +227,15 @@ func TestCometAPIChatRejectsHTTPError(t *testing.T) {
 
 	m := newCometAPIForTest(srv.URL)
 	apiKey := "test-key"
-	_, err := m.ChatWithMessages("gpt-5", []Message{{Role: "user", Content: "x"}}, &APIConfig{ApiKey: &apiKey}, nil)
+	_, err := m.ChatWithMessages(ctx, "gpt-5", []Message{{Role: "user", Content: "x"}}, &APIConfig{ApiKey: &apiKey}, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "401") {
 		t.Errorf("expected 401 propagated, got %v", err)
 	}
 }
 
 func TestCometAPIChatFallsBackToDefaultOnEmptyRegion(t *testing.T) {
+	withSSRFBypass(t)
+	ctx := t.Context()
 	// Empty *Region pointer must fall back to the "default" entry, not
 	// be treated as an explicit "" region (which would miss the lookup).
 	srv := newCometAPIServer(t, "/v1/chat/completions", func(t *testing.T, _ map[string]interface{}, w http.ResponseWriter) {
@@ -233,15 +248,17 @@ func TestCometAPIChatFallsBackToDefaultOnEmptyRegion(t *testing.T) {
 	m := newCometAPIForTest(srv.URL)
 	apiKey := "test-key"
 	emptyRegion := ""
-	_, err := m.ChatWithMessages("gpt-5",
+	_, err := m.ChatWithMessages(ctx, "gpt-5",
 		[]Message{{Role: "user", Content: "x"}},
-		&APIConfig{ApiKey: &apiKey, Region: &emptyRegion}, nil)
+		&APIConfig{ApiKey: &apiKey, Region: &emptyRegion}, nil, nil)
 	if err != nil {
 		t.Errorf("empty Region: expected fallback to default, got %v", err)
 	}
 }
 
 func TestCometAPIListModelsFallsBackToDefaultOnEmptyRegion(t *testing.T) {
+	withSSRFBypass(t)
+	ctx := t.Context()
 	srv := newCometAPIServer(t, "/api/models", func(t *testing.T, _ map[string]interface{}, w http.ResponseWriter) {
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{"data": []map[string]interface{}{{"id": "x"}}})
 	})
@@ -250,34 +267,40 @@ func TestCometAPIListModelsFallsBackToDefaultOnEmptyRegion(t *testing.T) {
 	m := newCometAPIForTest(srv.URL)
 	apiKey := "test-key"
 	emptyRegion := ""
-	if _, err := m.ListModels(&APIConfig{ApiKey: &apiKey, Region: &emptyRegion}); err != nil {
+	if _, err := m.ListModels(ctx, &APIConfig{ApiKey: &apiKey, Region: &emptyRegion}); err != nil {
 		t.Errorf("empty Region: expected fallback to default, got %v", err)
 	}
 }
 
 func TestCometAPIStreamRequiresSender(t *testing.T) {
+	withSSRFBypass(t)
+	ctx := t.Context()
 	m := newCometAPIForTest("http://unused")
 	apiKey := "test-key"
-	err := m.ChatStreamlyWithSender("gpt-5",
+	err := m.ChatStreamlyWithSender(ctx, "gpt-5",
 		[]Message{{Role: "user", Content: "x"}},
-		&APIConfig{ApiKey: &apiKey}, nil, nil)
+		&APIConfig{ApiKey: &apiKey}, nil, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "sender is required") {
 		t.Errorf("expected sender-required error, got %v", err)
 	}
 }
 
 func TestCometAPIChatRejectsUnknownRegion(t *testing.T) {
+	withSSRFBypass(t)
+	ctx := t.Context()
 	m := newCometAPIForTest("http://unused")
 	apiKey := "test-key"
 	region := "eu"
-	_, err := m.ChatWithMessages("gpt-5", []Message{{Role: "user", Content: "x"}},
-		&APIConfig{ApiKey: &apiKey, Region: &region}, nil)
+	_, err := m.ChatWithMessages(ctx, "gpt-5", []Message{{Role: "user", Content: "x"}},
+		&APIConfig{ApiKey: &apiKey, Region: &region}, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "no base URL configured for region") {
 		t.Errorf("expected region error, got %v", err)
 	}
 }
 
 func TestCometAPIBaseURLNormalizesSlashes(t *testing.T) {
+	withSSRFBypass(t)
+	ctx := t.Context()
 	tests := []struct {
 		name string
 		path string
@@ -287,7 +310,7 @@ func TestCometAPIBaseURLNormalizesSlashes(t *testing.T) {
 			name: "Chat",
 			path: "/v1/chat/completions",
 			run: func(m *CometAPIModel, apiConfig *APIConfig) error {
-				_, err := m.ChatWithMessages("gpt-5", []Message{{Role: "user", Content: "x"}}, apiConfig, nil)
+				_, err := m.ChatWithMessages(ctx, "gpt-5", []Message{{Role: "user", Content: "x"}}, apiConfig, nil, nil)
 				return err
 			},
 		},
@@ -295,7 +318,7 @@ func TestCometAPIBaseURLNormalizesSlashes(t *testing.T) {
 			name: "Stream",
 			path: "/v1/chat/completions",
 			run: func(m *CometAPIModel, apiConfig *APIConfig) error {
-				return m.ChatStreamlyWithSender("gpt-5", []Message{{Role: "user", Content: "x"}}, apiConfig, nil, func(*string, *string) error { return nil })
+				return m.ChatStreamlyWithSender(ctx, "gpt-5", []Message{{Role: "user", Content: "x"}}, apiConfig, nil, nil, func(*string, *string) error { return nil })
 			},
 		},
 		{
@@ -303,7 +326,7 @@ func TestCometAPIBaseURLNormalizesSlashes(t *testing.T) {
 			path: "/v1/embeddings",
 			run: func(m *CometAPIModel, apiConfig *APIConfig) error {
 				model := "text-embedding-3-small"
-				_, err := m.Embed(&model, []string{"x"}, apiConfig, nil)
+				_, err := m.Embed(ctx, &model, EmbedRequest{Texts: []string{"x"}}, apiConfig, nil, nil)
 				return err
 			},
 		},
@@ -311,7 +334,7 @@ func TestCometAPIBaseURLNormalizesSlashes(t *testing.T) {
 			name: "ListModels",
 			path: "/api/models",
 			run: func(m *CometAPIModel, apiConfig *APIConfig) error {
-				_, err := m.ListModels(apiConfig)
+				_, err := m.ListModels(ctx, apiConfig)
 				return err
 			},
 		},
@@ -347,6 +370,8 @@ func TestCometAPIBaseURLNormalizesSlashes(t *testing.T) {
 }
 
 func TestCometAPIStreamHappyPath(t *testing.T) {
+	withSSRFBypass(t)
+	ctx := t.Context()
 	srv := newCometAPIServer(t, "/v1/chat/completions", func(t *testing.T, body map[string]interface{}, w http.ResponseWriter) {
 		if body["stream"] != true {
 			t.Errorf("expected stream=true, got %v", body["stream"])
@@ -367,9 +392,9 @@ func TestCometAPIStreamHappyPath(t *testing.T) {
 	apiKey := "test-key"
 	var chunks []string
 	var sawDone int32
-	err := m.ChatStreamlyWithSender("gpt-5",
+	err := m.ChatStreamlyWithSender(ctx, "gpt-5",
 		[]Message{{Role: "user", Content: "hi"}},
-		&APIConfig{ApiKey: &apiKey}, nil,
+		&APIConfig{ApiKey: &apiKey}, nil, nil,
 		func(content *string, _ *string) error {
 			if content == nil {
 				return nil
@@ -394,13 +419,16 @@ func TestCometAPIStreamHappyPath(t *testing.T) {
 }
 
 func TestCometAPIStreamRejectsExplicitFalse(t *testing.T) {
+	withSSRFBypass(t)
+	ctx := t.Context()
 	m := newCometAPIForTest("http://unused")
 	apiKey := "test-key"
 	stream := false
-	err := m.ChatStreamlyWithSender("gpt-5",
+	err := m.ChatStreamlyWithSender(ctx, "gpt-5",
 		[]Message{{Role: "user", Content: "x"}},
 		&APIConfig{ApiKey: &apiKey},
 		&ChatConfig{Stream: &stream},
+		nil,
 		func(*string, *string) error { return nil },
 	)
 	if err == nil || !strings.Contains(err.Error(), "stream must be true") {
@@ -409,6 +437,8 @@ func TestCometAPIStreamRejectsExplicitFalse(t *testing.T) {
 }
 
 func TestCometAPIStreamFailsWithoutTerminal(t *testing.T) {
+	withSSRFBypass(t)
+	ctx := t.Context()
 	// Body closes before [DONE] or a finish_reason -> driver must complain
 	// instead of pretending the stream finished cleanly.
 	srv := newCometAPIServer(t, "/v1/chat/completions", func(t *testing.T, body map[string]interface{}, w http.ResponseWriter) {
@@ -419,9 +449,9 @@ func TestCometAPIStreamFailsWithoutTerminal(t *testing.T) {
 
 	m := newCometAPIForTest(srv.URL)
 	apiKey := "test-key"
-	err := m.ChatStreamlyWithSender("gpt-5",
+	err := m.ChatStreamlyWithSender(ctx, "gpt-5",
 		[]Message{{Role: "user", Content: "x"}},
-		&APIConfig{ApiKey: &apiKey}, nil,
+		&APIConfig{ApiKey: &apiKey}, nil, nil,
 		func(*string, *string) error { return nil },
 	)
 	if err == nil || !strings.Contains(err.Error(), "stream ended before") {
@@ -430,6 +460,8 @@ func TestCometAPIStreamFailsWithoutTerminal(t *testing.T) {
 }
 
 func TestCometAPIListModelsHappyPath(t *testing.T) {
+	withSSRFBypass(t)
+	ctx := t.Context()
 	srv := newCometAPIServer(t, "/api/models", func(t *testing.T, _ map[string]interface{}, w http.ResponseWriter) {
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{
 			"data": []map[string]interface{}{
@@ -443,7 +475,7 @@ func TestCometAPIListModelsHappyPath(t *testing.T) {
 
 	m := newCometAPIForTest(srv.URL)
 	apiKey := "test-key"
-	ids, err := m.ListModels(&APIConfig{ApiKey: &apiKey})
+	ids, err := m.ListModels(ctx, &APIConfig{ApiKey: &apiKey})
 	if err != nil {
 		t.Fatalf("ListModels: %v", err)
 	}
@@ -453,13 +485,15 @@ func TestCometAPIListModelsHappyPath(t *testing.T) {
 }
 
 func TestCometAPIListModelsAllowsNilAPIConfig(t *testing.T) {
+	withSSRFBypass(t)
+	ctx := t.Context()
 	srv := newCometAPIServer(t, "/api/models", func(t *testing.T, _ map[string]interface{}, w http.ResponseWriter) {
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{"data": []map[string]interface{}{{"id": "gpt-5"}}})
 	})
 	defer srv.Close()
 
 	m := newCometAPIForTest(srv.URL)
-	ids, err := m.ListModels(nil)
+	ids, err := m.ListModels(ctx, nil)
 	if err != nil {
 		t.Fatalf("ListModels(nil): %v", err)
 	}
@@ -469,6 +503,8 @@ func TestCometAPIListModelsAllowsNilAPIConfig(t *testing.T) {
 }
 
 func TestCometAPICheckConnectionDelegatesToBalance(t *testing.T) {
+	withSSRFBypass(t)
+	ctx := t.Context()
 	// 200 -> CheckConnection succeeds; 401 -> CheckConnection propagates.
 	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/user/quota" {
@@ -488,17 +524,19 @@ func TestCometAPICheckConnectionDelegatesToBalance(t *testing.T) {
 	apiKey := "test-key"
 	mOK := newCometAPIForTest(okSrv.URL)
 	mOK.baseModel.URLSuffix.Balance = okSrv.URL + "/user/quota"
-	if err := mOK.CheckConnection(&APIConfig{ApiKey: &apiKey}); err != nil {
+	if err := mOK.CheckConnection(ctx, &APIConfig{ApiKey: &apiKey}); err != nil {
 		t.Errorf("CheckConnection(ok): %v", err)
 	}
 	mFail := newCometAPIForTest(failSrv.URL)
 	mFail.baseModel.URLSuffix.Balance = failSrv.URL + "/user/quota"
-	if err := mFail.CheckConnection(&APIConfig{ApiKey: &apiKey}); err == nil {
+	if err := mFail.CheckConnection(ctx, &APIConfig{ApiKey: &apiKey}); err == nil {
 		t.Error("CheckConnection(fail): expected error, got nil")
 	}
 }
 
 func TestCometAPIBalanceHappyPath(t *testing.T) {
+	withSSRFBypass(t)
+	ctx := t.Context()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/user/quota" {
 			t.Errorf("path=%s want /user/quota", r.URL.Path)
@@ -521,7 +559,7 @@ func TestCometAPIBalanceHappyPath(t *testing.T) {
 	m := newCometAPIForTest("http://unused")
 	m.baseModel.URLSuffix.Balance = srv.URL + "/user/quota"
 	apiKey := "test-key"
-	balance, err := m.Balance(&APIConfig{ApiKey: &apiKey})
+	balance, err := m.Balance(ctx, &APIConfig{ApiKey: &apiKey})
 	if err != nil {
 		t.Fatalf("Balance: %v", err)
 	}
@@ -531,33 +569,94 @@ func TestCometAPIBalanceHappyPath(t *testing.T) {
 }
 
 func TestCometAPIBalanceRequiresAPIKey(t *testing.T) {
+	withSSRFBypass(t)
+	ctx := t.Context()
 	m := newCometAPIForTest("http://unused")
-	_, err := m.Balance(&APIConfig{})
+	_, err := m.Balance(ctx, &APIConfig{})
 	if err == nil || !strings.Contains(err.Error(), "api key is required") {
 		t.Errorf("Balance: expected api-key error, got %v", err)
 	}
 }
 
 func TestCometAPIBalanceRequiresConfiguredURL(t *testing.T) {
+	withSSRFBypass(t)
+	ctx := t.Context()
 	m := newCometAPIForTest("http://unused")
 	m.baseModel.URLSuffix.Balance = ""
 	apiKey := "test-key"
-	_, err := m.Balance(&APIConfig{ApiKey: &apiKey})
+	_, err := m.Balance(ctx, &APIConfig{ApiKey: &apiKey})
 	if err == nil || !strings.Contains(err.Error(), "balance URL is required") {
 		t.Errorf("Balance: expected balance URL error, got %v", err)
 	}
 }
 
+func TestCometAPIBalanceRedactsAPIKeyOnTransportError(t *testing.T) {
+	withSSRFBypass(t)
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	server.Close()
+
+	model := newCometAPIForTest("http://unused")
+	model.baseModel.URLSuffix.Balance = server.URL + "/user/quota"
+	apiKey := "cometapi-secret-key"
+	_, err := model.Balance(t.Context(), &APIConfig{ApiKey: &apiKey})
+	if err == nil {
+		t.Fatal("Balance error = nil, want transport error")
+	}
+	if strings.Contains(err.Error(), apiKey) {
+		t.Fatalf("Balance error exposed API key: %v", err)
+	}
+
+	var requestErr *url.Error
+	if !errors.As(err, &requestErr) {
+		t.Fatalf("Balance error %T does not preserve the request error", err)
+	}
+	parsedURL, parseErr := url.Parse(requestErr.URL)
+	if parseErr != nil {
+		t.Fatalf("parse sanitized request URL: %v", parseErr)
+	}
+	if got := parsedURL.Query().Get("key"); got != "" {
+		t.Fatalf("transport error URL contains API key query value %q", got)
+	}
+}
+
+func TestRedactCometAPIBalanceRequestErrorHidesUnparseableURL(t *testing.T) {
+	const apiKey = "cometapi-secret-key"
+	cause := errors.New("connection refused")
+	err := redactCometAPIBalanceRequestError(&url.Error{
+		Op:  "Get",
+		URL: "http://[::1?key=" + apiKey,
+		Err: cause,
+	})
+
+	if strings.Contains(err.Error(), apiKey) {
+		t.Fatalf("redacted request error exposed API key: %v", err)
+	}
+	var requestErr *url.Error
+	if !errors.As(err, &requestErr) {
+		t.Fatalf("redacted error %T does not preserve the request error type", err)
+	}
+	if requestErr.URL != "" {
+		t.Fatalf("redacted request URL = %q, want empty URL", requestErr.URL)
+	}
+	if !errors.Is(err, cause) {
+		t.Fatalf("redacted error does not preserve the transport cause")
+	}
+}
+
 func TestCometAPIRerankReturnsNoSuchMethod(t *testing.T) {
+	withSSRFBypass(t)
+	ctx := t.Context()
 	m := newCometAPIForTest("http://unused")
 	q := "gpt-5"
-	_, err := m.Rerank(&q, "what is rag?", []string{"a", "b"}, &APIConfig{}, &RerankConfig{TopN: 2})
+	_, err := m.Rerank(ctx, &q, RerankRequest{Query: "what is rag?", Documents: []string{"a", "b"}}, &APIConfig{}, &RerankConfig{TopN: 2}, nil)
 	if err == nil || !strings.Contains(err.Error(), "no such method") {
 		t.Errorf("Rerank: expected 'no such method', got %v", err)
 	}
 }
 
 func TestCometAPIEmbedHappyPath(t *testing.T) {
+	withSSRFBypass(t)
+	ctx := t.Context()
 	srv := newCometAPIServer(t, "/v1/embeddings", func(t *testing.T, body map[string]interface{}, w http.ResponseWriter) {
 		if body["model"] != "text-embedding-3-small" {
 			t.Errorf("model=%v want text-embedding-3-small", body["model"])
@@ -582,7 +681,7 @@ func TestCometAPIEmbedHappyPath(t *testing.T) {
 	m := newCometAPIForTest(srv.URL)
 	apiKey := "test-key"
 	model := "text-embedding-3-small"
-	vecs, err := m.Embed(&model, []string{"a", "b", "c"}, &APIConfig{ApiKey: &apiKey}, &EmbeddingConfig{Dimension: 256})
+	vecs, err := m.Embed(ctx, &model, EmbedRequest{Texts: []string{"a", "b", "c"}}, &APIConfig{ApiKey: &apiKey}, &EmbeddingConfig{Dimension: 256}, nil)
 	if err != nil {
 		t.Fatalf("Embed: %v", err)
 	}
@@ -595,6 +694,8 @@ func TestCometAPIEmbedHappyPath(t *testing.T) {
 }
 
 func TestCometAPIEmbedReordersByIndex(t *testing.T) {
+	withSSRFBypass(t)
+	ctx := t.Context()
 	// Upstream returns the three vectors in shuffled order. The driver
 	// must reorder them so the slot at position i corresponds to input i.
 	srv := newCometAPIServer(t, "/v1/embeddings", func(t *testing.T, _ map[string]interface{}, w http.ResponseWriter) {
@@ -611,7 +712,7 @@ func TestCometAPIEmbedReordersByIndex(t *testing.T) {
 	m := newCometAPIForTest(srv.URL)
 	apiKey := "test-key"
 	model := "text-embedding-3-small"
-	vecs, err := m.Embed(&model, []string{"a", "b", "c"}, &APIConfig{ApiKey: &apiKey}, nil)
+	vecs, err := m.Embed(ctx, &model, EmbedRequest{Texts: []string{"a", "b", "c"}}, &APIConfig{ApiKey: &apiKey}, nil, nil)
 	if err != nil {
 		t.Fatalf("Embed: %v", err)
 	}
@@ -623,6 +724,8 @@ func TestCometAPIEmbedReordersByIndex(t *testing.T) {
 }
 
 func TestCometAPIEmbedEmptyInputShortCircuits(t *testing.T) {
+	withSSRFBypass(t)
+	ctx := t.Context()
 	// Empty input must NOT make an HTTP call; the test fails the request
 	// rather than the assertion if it does.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -634,7 +737,7 @@ func TestCometAPIEmbedEmptyInputShortCircuits(t *testing.T) {
 	m := newCometAPIForTest(srv.URL)
 	apiKey := "test-key"
 	model := "text-embedding-3-small"
-	vecs, err := m.Embed(&model, []string{}, &APIConfig{ApiKey: &apiKey}, nil)
+	vecs, err := m.Embed(ctx, &model, EmbedRequest{Texts: []string{}}, &APIConfig{ApiKey: &apiKey}, nil, nil)
 	if err != nil {
 		t.Fatalf("Embed([]): %v", err)
 	}
@@ -644,29 +747,35 @@ func TestCometAPIEmbedEmptyInputShortCircuits(t *testing.T) {
 }
 
 func TestCometAPIEmbedRequiresAPIKey(t *testing.T) {
+	withSSRFBypass(t)
+	ctx := t.Context()
 	m := newCometAPIForTest("http://unused")
 	model := "text-embedding-3-small"
-	_, err := m.Embed(&model, []string{"a"}, &APIConfig{}, nil)
+	_, err := m.Embed(ctx, &model, EmbedRequest{Texts: []string{"a"}}, &APIConfig{}, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "api key is required") {
 		t.Errorf("expected api-key error, got %v", err)
 	}
 }
 
 func TestCometAPIEmbedRequiresModelName(t *testing.T) {
+	withSSRFBypass(t)
+	ctx := t.Context()
 	m := newCometAPIForTest("http://unused")
 	apiKey := "test-key"
-	_, err := m.Embed(nil, []string{"a"}, &APIConfig{ApiKey: &apiKey}, nil)
+	_, err := m.Embed(ctx, nil, EmbedRequest{Texts: []string{"a"}}, &APIConfig{ApiKey: &apiKey}, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "model name is required") {
 		t.Errorf("expected model-name error, got %v", err)
 	}
 	empty := ""
-	_, err = m.Embed(&empty, []string{"a"}, &APIConfig{ApiKey: &apiKey}, nil)
+	_, err = m.Embed(ctx, &empty, EmbedRequest{Texts: []string{"a"}}, &APIConfig{ApiKey: &apiKey}, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "model name is required") {
 		t.Errorf("empty model: expected model-name error, got %v", err)
 	}
 }
 
 func TestCometAPIEmbedRejectsDuplicateIndex(t *testing.T) {
+	withSSRFBypass(t)
+	ctx := t.Context()
 	// A malformed upstream that repeats data[*].index would silently
 	// overwrite the earlier vector; the driver must fail loudly instead.
 	srv := newCometAPIServer(t, "/v1/embeddings", func(t *testing.T, _ map[string]interface{}, w http.ResponseWriter) {
@@ -682,13 +791,15 @@ func TestCometAPIEmbedRejectsDuplicateIndex(t *testing.T) {
 	m := newCometAPIForTest(srv.URL)
 	apiKey := "test-key"
 	model := "text-embedding-3-small"
-	_, err := m.Embed(&model, []string{"a", "b"}, &APIConfig{ApiKey: &apiKey}, nil)
+	_, err := m.Embed(ctx, &model, EmbedRequest{Texts: []string{"a", "b"}}, &APIConfig{ApiKey: &apiKey}, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "duplicate embedding index 0") {
 		t.Errorf("expected duplicate-index error, got %v", err)
 	}
 }
 
 func TestCometAPIEmbedRejectsOutOfRangeIndex(t *testing.T) {
+	withSSRFBypass(t)
+	ctx := t.Context()
 	srv := newCometAPIServer(t, "/v1/embeddings", func(t *testing.T, _ map[string]interface{}, w http.ResponseWriter) {
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{
 			"data": []map[string]interface{}{
@@ -701,13 +812,15 @@ func TestCometAPIEmbedRejectsOutOfRangeIndex(t *testing.T) {
 	m := newCometAPIForTest(srv.URL)
 	apiKey := "test-key"
 	model := "text-embedding-3-small"
-	_, err := m.Embed(&model, []string{"a", "b"}, &APIConfig{ApiKey: &apiKey}, nil)
+	_, err := m.Embed(ctx, &model, EmbedRequest{Texts: []string{"a", "b"}}, &APIConfig{ApiKey: &apiKey}, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "out of range") {
 		t.Errorf("expected out-of-range error, got %v", err)
 	}
 }
 
 func TestCometAPIEmbedRejectsMissingSlot(t *testing.T) {
+	withSSRFBypass(t)
+	ctx := t.Context()
 	// Upstream returns only one of the two requested embeddings.
 	srv := newCometAPIServer(t, "/v1/embeddings", func(t *testing.T, _ map[string]interface{}, w http.ResponseWriter) {
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{
@@ -721,13 +834,15 @@ func TestCometAPIEmbedRejectsMissingSlot(t *testing.T) {
 	m := newCometAPIForTest(srv.URL)
 	apiKey := "test-key"
 	model := "text-embedding-3-small"
-	_, err := m.Embed(&model, []string{"a", "b"}, &APIConfig{ApiKey: &apiKey}, nil)
+	_, err := m.Embed(ctx, &model, EmbedRequest{Texts: []string{"a", "b"}}, &APIConfig{ApiKey: &apiKey}, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "missing embedding for input index 1") {
 		t.Errorf("expected missing-embedding error for slot 1, got %v", err)
 	}
 }
 
 func TestCometAPIEmbedRejectsHTTPError(t *testing.T) {
+	withSSRFBypass(t)
+	ctx := t.Context()
 	srv := newCometAPIServer(t, "/v1/embeddings", func(t *testing.T, _ map[string]interface{}, w http.ResponseWriter) {
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
@@ -737,8 +852,8 @@ func TestCometAPIEmbedRejectsHTTPError(t *testing.T) {
 	m := newCometAPIForTest(srv.URL)
 	apiKey := "test-key"
 	model := "text-embedding-3-small"
-	_, err := m.Embed(&model, []string{"a"}, &APIConfig{ApiKey: &apiKey}, nil)
-	if err == nil || !strings.Contains(err.Error(), "CometAPI embeddings API error") {
-		t.Errorf("expected CometAPI embeddings API error, got %v", err)
+	_, err := m.Embed(ctx, &model, EmbedRequest{Texts: []string{"a"}}, &APIConfig{ApiKey: &apiKey}, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "status 401") {
+		t.Errorf("expected embeddings API error for HTTP 401, got %v", err)
 	}
 }

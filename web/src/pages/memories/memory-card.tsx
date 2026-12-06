@@ -1,5 +1,6 @@
 import { HomeCard } from '@/components/home-card';
 import { MoreButton } from '@/components/more-button';
+import { SharedBadge } from '@/components/shared-badge';
 import { useNavigatePage } from '@/hooks/logic-hooks/navigate-hooks';
 import { IMemory } from './interface';
 import { MemoryDropdown } from './memory-dropdown';
@@ -7,8 +8,13 @@ import { MemoryDropdown } from './memory-dropdown';
 interface IProps {
   data: IMemory;
   showMemoryRenameModal: (data: IMemory) => void;
+  showPrivilegeModal: () => void;
 }
-export function MemoryCard({ data, showMemoryRenameModal }: IProps) {
+export function MemoryCard({
+  data,
+  showMemoryRenameModal,
+  showPrivilegeModal,
+}: IProps) {
   const { navigateToMemory } = useNavigatePage();
 
   return (
@@ -23,10 +29,12 @@ export function MemoryCard({ data, showMemoryRenameModal }: IProps) {
         <MemoryDropdown
           memory={data}
           showMemoryRenameModal={showMemoryRenameModal}
+          showPrivilegeModal={showPrivilegeModal}
         >
           <MoreButton></MoreButton>
         </MemoryDropdown>
       }
+      sharedBadge={<SharedBadge>{data?.owner_name}</SharedBadge>}
       onClick={navigateToMemory(data?.id)}
     />
   );

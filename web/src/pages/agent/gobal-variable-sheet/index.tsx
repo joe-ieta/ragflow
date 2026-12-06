@@ -11,9 +11,8 @@ import { useSetModalState } from '@/hooks/common-hooks';
 import { useFetchAgent } from '@/hooks/use-agent-request';
 import { GlobalVariableType } from '@/interfaces/database/agent';
 import { cn } from '@/lib/utils';
-import { t } from 'i18next';
 import { Trash2 } from 'lucide-react';
-import { useState } from 'react';
+import { MouseEventHandler, useState } from 'react';
 import { FieldValues } from 'react-hook-form';
 import { useSaveGraph } from '../hooks/use-save-graph';
 import { AddVariableModal } from './component/add-variable-modal';
@@ -24,6 +23,11 @@ import {
   TypesWithArray,
 } from './constant';
 import { useObjectFields } from './hooks/use-object-fields';
+import { useTranslation } from 'react-i18next';
+
+const stopPropagation: MouseEventHandler<HTMLButtonElement> = (e) => {
+  e.stopPropagation();
+};
 
 export type IGlobalParamModalProps = {
   data: any;
@@ -32,8 +36,9 @@ export type IGlobalParamModalProps = {
 export const GlobalParamSheet = (props: IGlobalParamModalProps) => {
   const { hideModal } = props;
   const { data, refetch } = useFetchAgent();
+  const { t } = useTranslation();
   const { visible, showModal, hideModal: hideAddModal } = useSetModalState();
-  const [fields, setFields] = useState<FormFieldConfig[]>(GlobalFormFields);
+  const [fields, setFields] = useState<FormFieldConfig[]>(GlobalFormFields(t));
   const [defaultValues, setDefaultValues] = useState<FieldValues>(
     GlobalVariableFormDefaultValues,
   );
@@ -91,7 +96,7 @@ export const GlobalParamSheet = (props: IGlobalParamModalProps) => {
           <div className="px-5 pb-5">
             <BlockButton
               onClick={() => {
-                setFields(GlobalFormFields);
+                setFields(GlobalFormFields(t));
                 setDefaultValues(GlobalVariableFormDefaultValues);
                 showModal();
               }}
@@ -140,9 +145,7 @@ export const GlobalParamSheet = (props: IGlobalParamModalProps) => {
                         <Button
                           variant={'secondary'}
                           className="bg-transparent hidden text-text-secondary border-none group-hover:bg-bg-card group-hover:text-text-primary group-hover:border group-hover:block"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                          }}
+                          onClick={stopPropagation}
                         >
                           <Trash2 className="w-4 h-4" />
                         </Button>

@@ -17,10 +17,13 @@
 package dao
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"ragflow/internal/common"
 	"ragflow/internal/entity"
@@ -30,18 +33,21 @@ import (
 type ChatSessionDAO struct{}
 
 type ListAgentSessionsParams struct {
-	AgentID    string
-	Page       int
-	PageSize   int
-	OrderBy    string
-	Desc       bool
-	SessionID  string
-	UserID     string
-	IncludeDSL bool
-	Keywords   string
-	FromDate   *time.Time
-	ToDate     *time.Time
-	ExpUserID  string
+	AgentID        string
+	Page           int
+	PageSize       int
+	OrderBy        string
+	Desc           bool
+	SessionID      string
+	UserID         string
+	TenantID       string
+	IncludeDSL     bool
+	NoHistory      bool
+	HistoryOptions ConversationHistoryOptions
+	Keywords       string
+	FromDate       *time.Time
+	ToDate         *time.Time
+	ExpUserID      string
 }
 
 // NewChatSessionDAO create chat session DAO
@@ -50,86 +56,156 @@ func NewChatSessionDAO() *ChatSessionDAO {
 }
 
 // GetByID gets chat session by ID
-func (dao *ChatSessionDAO) GetByID(id string) (*entity.ChatSession, error) {
+func (dao *ChatSessionDAO) GetByID(ctx context.Context, db *gorm.DB, id string, options ...ConversationHistoryOptions) (*entity.ChatSession, error) {
+	historyOptions := ConversationHistoryOptions{}
+	if len(options) > 0 {
+		historyOptions = options[0]
+	}
 	var conv entity.ChatSession
-	err := DB.Where("id = ?", id).First(&conv).Error
+	err := db.WithContext(ctx).Session(&gorm.Session{QueryFields: true}).Take(&conv, "id = ?", id).Error
 	if err != nil {
+		return nil, err
+	}
+	if err = hydrateChatSessions(ctx, db, []*entity.ChatSession{&conv}, historyOptions); err != nil {
 		return nil, err
 	}
 	return &conv, nil
 }
 
 // GetBySessionIDAndChatID gets a chat session by session ID and chat ID.
-func (dao *ChatSessionDAO) GetBySessionIDAndChatID(sessionID, chatID string) (*entity.ChatSession, error) {
+func (dao *ChatSessionDAO) GetBySessionIDAndChatID(ctx context.Context, db *gorm.DB, sessionID, chatID string, options ...ConversationHistoryOptions) (*entity.ChatSession, error) {
+	historyOptions := ConversationHistoryOptions{}
+	if len(options) > 0 {
+		historyOptions = options[0]
+	}
 	var conv entity.ChatSession
-	err := DB.Where("id = ? AND dialog_id = ?", sessionID, chatID).First(&conv).Error
+	err := db.WithContext(ctx).Session(&gorm.Session{QueryFields: true}).Where("id = ? AND dialog_id = ?", sessionID, chatID).First(&conv).Error
 	if err != nil {
+		return nil, err
+	}
+	if err = hydrateChatSessions(ctx, db, []*entity.ChatSession{&conv}, historyOptions); err != nil {
 		return nil, err
 	}
 	return &conv, nil
 }
 
 // Create creates a new chat session
-func (dao *ChatSessionDAO) Create(conv *entity.ChatSession) error {
-	return DB.Create(conv).Error
+func (dao *ChatSessionDAO) Create(ctx context.Context, db *gorm.DB, conv *entity.ChatSession) error {
+	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(conv).Error; err != nil {
+			return err
+		}
+		return createHistory(ctx, tx, conversationMessageTable, "message", conv.ID, conv.Message)
+	})
 }
 
 // UpdateByID updates a chat session by ID
-func (dao *ChatSessionDAO) UpdateByID(id string, updates map[string]interface{}) error {
+func (dao *ChatSessionDAO) UpdateByID(ctx context.Context, db *gorm.DB, id string, updates map[string]interface{}) error {
 	if updates == nil {
 		updates = make(map[string]interface{})
+	}
+
+	historyUpdate, targeted := updates["history_update"].(ConversationHistoryUpdate)
+	delete(updates, "history_update")
+	for key := range updates {
+		switch key {
+		case "message", "Message", "messages", "Messages", "reference", "Reference":
+			return errors.New("does not support")
+		}
 	}
 
 	now := time.Now().Local()
 	updates["update_time"] = now.UnixMilli()
 	updates["update_date"] = now.Truncate(time.Second)
 
-	result := DB.Session(&gorm.Session{SkipHooks: true}).Model(&entity.ChatSession{}).Where("id = ?", id).Updates(updates)
-	if result.Error != nil {
-		return result.Error
-	}
-	if result.RowsAffected == 0 {
-		var count int64
-		if err := DB.Model(&entity.ChatSession{}).Where("id = ?", id).Count(&count).Error; err != nil {
-			return err
+	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		result := tx.Session(&gorm.Session{SkipHooks: true}).Model(&entity.ChatSession{}).Where("id = ?", id).Updates(updates)
+		if result.Error != nil {
+			return result.Error
 		}
-		if count == 0 {
-			return gorm.ErrRecordNotFound
+		if result.RowsAffected == 0 {
+			var count int64
+			if err := tx.Model(&entity.ChatSession{}).Where("id = ?", id).Count(&count).Error; err != nil {
+				return err
+			}
+			if count == 0 {
+				return gorm.ErrRecordNotFound
+			}
 		}
-	}
-	return nil
+		if targeted {
+			return updateConversationHistory(ctx, tx, conversationMessageTable, id, historyUpdate)
+		}
+		return nil
+	})
 }
 
 // DeleteByID deletes a chat session by ID (hard delete)
-func (dao *ChatSessionDAO) DeleteByID(id string) error {
-	return DB.Where("id = ?", id).Delete(&entity.ChatSession{}).Error
+func (dao *ChatSessionDAO) DeleteByID(ctx context.Context, db *gorm.DB, id string) error {
+	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var parent entity.ChatSession
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").Where("id = ?", id).Take(&parent).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		if err := deleteHistory(ctx, tx, []string{conversationMessageTable}, []string{id}); err != nil {
+			return err
+		}
+		return tx.Where("id = ?", id).Delete(&entity.ChatSession{}).Error
+	})
 }
 
-// ListByChatID lists chat sessions by chat ID
-func (dao *ChatSessionDAO) ListByChatID(chatID string) ([]*entity.ChatSession, error) {
-	var convs []*entity.ChatSession
-	err := DB.Where("dialog_id = ?", chatID).
-		Order("create_time DESC").
-		Find(&convs).Error
-	return convs, err
-}
-
-// CheckDialogExists checks if a dialog exists with given tenant_id and dialog_id
-func (dao *ChatSessionDAO) CheckDialogExists(tenantID, chatID string) (bool, error) {
-	var count int64
-	err := DB.Model(&entity.Chat{}).
-		Where("tenant_id = ? AND id = ? AND status = ?", tenantID, chatID, common.StatusDialogValid).
-		Count(&count).Error
-	if err != nil {
-		return false, err
+// ListByResourceIDs lists sessions for a chat, optionally restricted to sessionIDs.
+func (dao *ChatSessionDAO) ListByResourceIDs(ctx context.Context, db *gorm.DB, chatID string, sessionIDs []string, sessionID, name, sessionUserID string, terms []OrderTerm, page, pageSize int, options ...ConversationHistoryOptions) ([]*entity.ChatSession, int64, error) {
+	if sessionIDs != nil && len(sessionIDs) == 0 {
+		return []*entity.ChatSession{}, 0, nil
 	}
-	return count > 0, nil
+	var chatSessions []*entity.ChatSession
+	query := db.WithContext(ctx).Session(&gorm.Session{QueryFields: true}).Model(&entity.ChatSession{}).Where("dialog_id = ?", chatID)
+	if sessionIDs != nil {
+		query = query.Where("id IN ?", sessionIDs)
+	}
+	if sessionID != "" {
+		query = query.Where("id = ?", sessionID)
+	}
+	if name != "" {
+		query = query.Where("name = ?", name)
+	}
+	if sessionUserID != "" {
+		query = query.Where("user_id = ?", sessionUserID)
+	}
+	var total int64
+	if err := query.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	if pageSize == 0 {
+		return []*entity.ChatSession{}, total, nil
+	}
+	query = query.Order(chatSessionOrderClause(terms)).Order("id DESC")
+	if pageSize > 0 {
+		if page < 1 {
+			page = common.DefaultPage
+		}
+		query = query.Offset((page - 1) * pageSize).Limit(pageSize)
+	}
+	err := query.Find(&chatSessions).Error
+	if err != nil {
+		return nil, 0, err
+	}
+	historyOptions := ConversationHistoryOptions{}
+	if len(options) > 0 {
+		historyOptions = options[0]
+	}
+	if !historyOptions.NoHistory {
+		if err = hydrateChatSessions(ctx, db, chatSessions, historyOptions); err != nil {
+			return nil, 0, err
+		}
+	}
+	return chatSessions, total, nil
 }
 
 // GetDialogByID gets dialog by ID
-func (dao *ChatSessionDAO) GetDialogByID(chatID string) (*entity.Chat, error) {
+func (dao *ChatSessionDAO) GetDialogByID(ctx context.Context, db *gorm.DB, chatID string) (*entity.Chat, error) {
 	var dialog entity.Chat
-	err := DB.Where("id = ? AND status = ?", chatID, common.StatusDialogValid).First(&dialog).Error
+	err := db.WithContext(ctx).Where("id = ? AND status = ?", chatID, common.StatusDialogValid).First(&dialog).Error
 	if err != nil {
 		return nil, err
 	}
@@ -137,22 +213,48 @@ func (dao *ChatSessionDAO) GetDialogByID(chatID string) (*entity.Chat, error) {
 }
 
 // DeleteByDialogIDs deletes chat sessions by dialog IDs (hard delete)
-func (dao *ChatSessionDAO) DeleteByDialogIDs(dialogIDs []string) (int64, error) {
+func (dao *ChatSessionDAO) DeleteByDialogIDs(ctx context.Context, db *gorm.DB, dialogIDs []string) (int64, error) {
 	if len(dialogIDs) == 0 {
 		return 0, nil
 	}
-	result := DB.Unscoped().Where("dialog_id IN ?", dialogIDs).Delete(&entity.ChatSession{})
-	return result.RowsAffected, result.Error
+	var rowsAffected int64
+	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var ids []string
+		if err := tx.Model(&entity.ChatSession{}).Clauses(clause.Locking{Strength: "UPDATE"}).Where("dialog_id IN ?", dialogIDs).Order("id").Pluck("id", &ids).Error; err != nil {
+			return err
+		}
+		if err := deleteHistory(ctx, tx, []string{conversationMessageTable}, ids); err != nil {
+			return err
+		}
+		result := tx.Unscoped().Where("dialog_id IN ?", dialogIDs).Delete(&entity.ChatSession{})
+		rowsAffected = result.RowsAffected
+		return result.Error
+	})
+	return rowsAffected, err
 }
 
-func (dao *ChatSessionDAO) ListAgentSessionNames(agentID, expUserID string) ([]map[string]interface{}, error) {
+func (dao *ChatSessionDAO) ListAgentSessionNames(ctx context.Context, db *gorm.DB, agentID, expUserID string, page, pageSize int) (int64, []map[string]interface{}, error) {
+	query := db.WithContext(ctx).Model(&entity.API4Conversation{}).Where("dialog_id = ? AND exp_user_id = ?", agentID, expUserID)
+	var total int64
+	if err := query.Count(&total).Error; err != nil {
+		return 0, nil, err
+	}
+
+	if page <= 0 {
+		page = common.DefaultPage
+	}
+	if pageSize <= 0 {
+		pageSize = common.DefaultPageSize
+	}
+
 	var rows []map[string]interface{}
-	err := DB.Model(&entity.API4Conversation{}).
+	err := query.
 		Select("id", "name").
-		Where("dialog_id = ? AND exp_user_id = ?", agentID, expUserID).
-		Order("create_date DESC").
+		Order("create_date DESC, id DESC").
+		Offset((page - 1) * pageSize).
+		Limit(pageSize).
 		Find(&rows).Error
-	return rows, err
+	return total, rows, err
 }
 
 func normalizeAgentSessionOrderBy(orderBy string) string {
@@ -182,8 +284,8 @@ func normalizeAgentSessionOrderBy(orderBy string) string {
 	}
 }
 
-func (dao *ChatSessionDAO) ListAgentSessions(params ListAgentSessionsParams) (int64, []*entity.API4Conversation, error) {
-	query := DB.Model(&entity.API4Conversation{}).Where("dialog_id = ?", params.AgentID)
+func (dao *ChatSessionDAO) ListAgentSessions(ctx context.Context, db *gorm.DB, params ListAgentSessionsParams) (int64, []*entity.API4Conversation, error) {
+	query := db.WithContext(ctx).Session(&gorm.Session{QueryFields: true}).Model(&entity.API4Conversation{}).Where("dialog_id = ?", params.AgentID)
 	if !params.IncludeDSL {
 		query = query.Omit("dsl")
 	}
@@ -197,7 +299,9 @@ func (dao *ChatSessionDAO) ListAgentSessions(params ListAgentSessionsParams) (in
 	}
 
 	if params.Keywords != "" {
-		query = query.Where("LOWER(message) LIKE ?", "%"+strings.ToLower(params.Keywords)+"%")
+		keywords := strings.ToLower(params.Keywords)
+		keywordPattern := "%" + keywords + "%"
+		query = query.Where("(LOWER(id) LIKE ? OR LOWER(name) LIKE ?)", keywordPattern, keywordPattern)
 	}
 
 	dateColumn := "create_date"
@@ -231,12 +335,12 @@ func (dao *ChatSessionDAO) ListAgentSessions(params ListAgentSessionsParams) (in
 
 	page := params.Page
 	if page <= 0 {
-		page = 1
+		page = common.DefaultPage
 	}
 
 	pageSize := params.PageSize
 	if pageSize <= 0 {
-		pageSize = 30
+		pageSize = common.DefaultPageSize
 	}
 
 	var sessions []*entity.API4Conversation
@@ -245,6 +349,14 @@ func (dao *ChatSessionDAO) ListAgentSessions(params ListAgentSessionsParams) (in
 		Offset((page - 1) * pageSize).
 		Limit(pageSize).
 		Find(&sessions).Error
+	if err != nil {
+		return 0, nil, err
+	}
+	if !params.NoHistory {
+		if err = hydrateAPIConversations(ctx, db, sessions, params.HistoryOptions); err != nil {
+			return 0, nil, err
+		}
+	}
 
-	return total, sessions, err
+	return total, sessions, nil
 }

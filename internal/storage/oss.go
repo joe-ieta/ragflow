@@ -17,47 +17,53 @@
 package storage
 
 import (
-	"bytes"
 	"context"
-	"errors"
 	"fmt"
-	"ragflow/internal/server"
-	"time"
+	"ragflow/internal/common"
+	"ragflow/internal/server/config"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/config"
+	s3Config "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/aws/smithy-go"
 	"go.uber.org/zap"
 )
 
-// OSSStorage implements Storage interface for Aliyun OSS
-// OSS uses S3-compatible API
+// OSSStorage implements Storage for Aliyun OSS. The shared S3-compatible
+// surface lives in s3Base; this file holds only what differs for OSS: the
+// connection setup, the path-folding semantics (no logical-bucket segment —
+// see doc.go), and the refusal to remove logical buckets in shared-bucket
+// mode.
 type OSSStorage struct {
-	client     *s3.Client
-	bucket     string
-	prefixPath string
-	config     *server.OSSConfig
+	s3Base
+	client *s3.Client // owned by connect/reconnect; the base reads it via its getter
+	config config.OSSConfig
 }
 
 // NewOSSStorage creates a new OSS storage instance
-func NewOSSStorage(config *server.OSSConfig) (*OSSStorage, error) {
+func NewOSSStorage(ctx context.Context, config config.OSSConfig) (*OSSStorage, error) {
 	storage := &OSSStorage{
-		bucket:     config.Bucket,
-		prefixPath: config.PrefixPath,
-		config:     config,
+		config: config,
 	}
 
-	if err := storage.connect(); err != nil {
+	if err := storage.connect(ctx); err != nil {
 		return nil, err
+	}
+
+	storage.s3Base = s3Base{
+		client:     func() *s3.Client { return storage.client },
+		bucket:     config.Bucket,
+		prefixPath: config.PrefixPath,
+		typeName:   "oss",
+		resolve:    storage.resolveBucketAndPath,
+		makeBucket: storage.createBucket,
+		reconnect:  storage.reconnect,
 	}
 
 	return storage, nil
 }
 
-func (o *OSSStorage) connect() error {
-	ctx := context.Background()
+func (o *OSSStorage) connect(ctx context.Context) error {
 
 	// Create static credentials
 	creds := credentials.NewStaticCredentialsProvider(
@@ -67,9 +73,9 @@ func (o *OSSStorage) connect() error {
 	)
 
 	// Load configuration
-	cfg, err := config.LoadDefaultConfig(ctx,
-		config.WithRegion(o.config.Region),
-		config.WithCredentialsProvider(creds),
+	cfg, err := s3Config.LoadDefaultConfig(ctx,
+		s3Config.WithRegion(o.config.Region),
+		s3Config.WithCredentialsProvider(creds),
 	)
 	if err != nil {
 		return fmt.Errorf("failed to load OSS config: %w", err)
@@ -83,9 +89,9 @@ func (o *OSSStorage) connect() error {
 	return nil
 }
 
-func (o *OSSStorage) reconnect() {
-	if err := o.connect(); err != nil {
-		zap.L().Error("Failed to reconnect to OSS", zap.Error(err))
+func (o *OSSStorage) reconnect(ctx context.Context) {
+	if err := o.connect(ctx); err != nil {
+		common.Error("Failed to reconnect to OSS", err)
 	}
 }
 
@@ -103,216 +109,25 @@ func (o *OSSStorage) resolveBucketAndPath(bucket, fnm string) (string, string) {
 	return actualBucket, actualPath
 }
 
-// Health checks OSS service availability
-func (o *OSSStorage) Health() bool {
-	bucket := o.bucket
-	if bucket == "" {
-		bucket = "health-check-bucket"
-	}
-
-	fnm := "txtxtxtxt1"
-	if o.prefixPath != "" {
-		fnm = fmt.Sprintf("%s/%s", o.prefixPath, fnm)
-	}
-	binary := []byte("_t@@@1")
-
-	ctx := context.Background()
-
-	// Ensure bucket exists
-	if !o.BucketExists(bucket) {
-		_, err := o.client.CreateBucket(ctx, &s3.CreateBucketInput{
-			Bucket: aws.String(bucket),
-		})
-		if err != nil {
-			zap.L().Error("Failed to create bucket for health check", zap.String("bucket", bucket), zap.Error(err))
-			return false
-		}
-	}
-
-	// Try to upload a test object
-	reader := bytes.NewReader(binary)
-	_, err := o.client.PutObject(ctx, &s3.PutObjectInput{
+func (o *OSSStorage) createBucket(ctx context.Context, bucket string) error {
+	_, err := o.client.CreateBucket(ctx, &s3.CreateBucketInput{
 		Bucket: aws.String(bucket),
-		Key:    aws.String(fnm),
-		Body:   reader,
 	})
-
-	if err != nil {
-		zap.L().Error("Health check failed", zap.Error(err))
-		return false
-	}
-
-	return true
+	return err
 }
 
-// Put uploads an object to OSS
-func (o *OSSStorage) Put(bucket, fnm string, binary []byte, tenantID ...string) error {
-	bucket, fnm = o.resolveBucketAndPath(bucket, fnm)
-
-	ctx := context.Background()
-
-	for i := 0; i < 2; i++ {
-		// Ensure bucket exists
-		if !o.BucketExists(bucket) {
-			_, err := o.client.CreateBucket(ctx, &s3.CreateBucketInput{
-				Bucket: aws.String(bucket),
-			})
-			if err != nil {
-				zap.L().Error("Failed to create bucket", zap.String("bucket", bucket), zap.Error(err))
-				o.reconnect()
-				time.Sleep(time.Second)
-				continue
-			}
-			zap.L().Info("Created bucket", zap.String("bucket", bucket))
-		}
-
-		reader := bytes.NewReader(binary)
-		_, err := o.client.PutObject(ctx, &s3.PutObjectInput{
-			Bucket: aws.String(bucket),
-			Key:    aws.String(fnm),
-			Body:   reader,
-		})
-		if err != nil {
-			zap.L().Error("Failed to put object", zap.String("bucket", bucket), zap.String("key", fnm), zap.Error(err))
-			o.reconnect()
-			time.Sleep(time.Second)
-			continue
-		}
-
-		return nil
-	}
-
-	return fmt.Errorf("failed to put object after retries")
-}
-
-// Get retrieves an object from OSS
-func (o *OSSStorage) Get(bucket, fnm string, tenantID ...string) ([]byte, error) {
-	bucket, fnm = o.resolveBucketAndPath(bucket, fnm)
-
-	ctx := context.Background()
-
-	for i := 0; i < 2; i++ {
-		result, err := o.client.GetObject(ctx, &s3.GetObjectInput{
-			Bucket: aws.String(bucket),
-			Key:    aws.String(fnm),
-		})
-		if err != nil {
-			zap.L().Error("Failed to get object", zap.String("bucket", bucket), zap.String("key", fnm), zap.Error(err))
-			o.reconnect()
-			time.Sleep(time.Second)
-			continue
-		}
-		defer result.Body.Close()
-
-		buf := new(bytes.Buffer)
-		if _, err := buf.ReadFrom(result.Body); err != nil {
-			zap.L().Error("Failed to read object data", zap.String("bucket", bucket), zap.String("key", fnm), zap.Error(err))
-			o.reconnect()
-			time.Sleep(time.Second)
-			continue
-		}
-
-		return buf.Bytes(), nil
-	}
-
-	return nil, fmt.Errorf("failed to get object after retries")
-}
-
-// Remove removes an object from OSS
-func (o *OSSStorage) Remove(bucket, fnm string, tenantID ...string) error {
-	bucket, fnm = o.resolveBucketAndPath(bucket, fnm)
-
-	ctx := context.Background()
-
-	_, err := o.client.DeleteObject(ctx, &s3.DeleteObjectInput{
-		Bucket: aws.String(bucket),
-		Key:    aws.String(fnm),
-	})
-	if err != nil {
-		zap.L().Error("Failed to remove object", zap.String("bucket", bucket), zap.String("key", fnm), zap.Error(err))
-		return err
-	}
-
-	return nil
-}
-
-// ObjExist checks if an object exists in OSS
-func (o *OSSStorage) ObjExist(bucket, fnm string, tenantID ...string) bool {
-	bucket, fnm = o.resolveBucketAndPath(bucket, fnm)
-
-	ctx := context.Background()
-
-	_, err := o.client.HeadObject(ctx, &s3.HeadObjectInput{
-		Bucket: aws.String(bucket),
-		Key:    aws.String(fnm),
-	})
-	if err != nil {
-		if isOSSNotFound(err) {
-			return false
-		}
-		return false
-	}
-
-	return true
-}
-
-// GetPresignedURL generates a presigned URL for accessing an object
-func (o *OSSStorage) GetPresignedURL(bucket, fnm string, expires time.Duration, tenantID ...string) (string, error) {
-	bucket, fnm = o.resolveBucketAndPath(bucket, fnm)
-
-	ctx := context.Background()
-
-	presignClient := s3.NewPresignClient(o.client)
-
-	for i := 0; i < 10; i++ {
-		req, err := presignClient.PresignGetObject(ctx, &s3.GetObjectInput{
-			Bucket: aws.String(bucket),
-			Key:    aws.String(fnm),
-		}, s3.WithPresignExpires(expires))
-		if err != nil {
-			zap.L().Error("Failed to generate presigned URL", zap.String("bucket", bucket), zap.String("key", fnm), zap.Error(err))
-			o.reconnect()
-			time.Sleep(time.Second)
-			continue
-		}
-
-		return req.URL, nil
-	}
-
-	return "", fmt.Errorf("failed to generate presigned URL after 10 retries")
-}
-
-// BucketExists checks if a bucket exists
-func (o *OSSStorage) BucketExists(bucket string) bool {
-	actualBucket := bucket
+// RemoveBucket removes a bucket and all its objects. In shared-bucket mode a
+// logical bucket has no physical isolation, so removal is refused rather than
+// silently clearing the shared prefix.
+func (o *OSSStorage) RemoveBucket(ctx context.Context, bucket string) error {
 	if o.bucket != "" {
-		actualBucket = o.bucket
+		return fmt.Errorf("cannot remove logical OSS bucket %s: shared bucket mode does not isolate objects by logical bucket", bucket)
 	}
 
-	ctx := context.Background()
-
-	_, err := o.client.HeadBucket(ctx, &s3.HeadBucketInput{
-		Bucket: aws.String(actualBucket),
-	})
-	if err != nil {
-		zap.L().Debug("Bucket does not exist or error", zap.String("bucket", actualBucket), zap.Error(err))
-		return false
-	}
-
-	return true
-}
-
-// RemoveBucket removes a bucket and all its objects
-func (o *OSSStorage) RemoveBucket(bucket string) error {
 	actualBucket := bucket
-	if o.bucket != "" {
-		actualBucket = o.bucket
-	}
-
-	ctx := context.Background()
 
 	// Check if bucket exists
-	if !o.BucketExists(actualBucket) {
+	if !o.BucketExists(ctx, actualBucket) {
 		return nil
 	}
 
@@ -324,17 +139,16 @@ func (o *OSSStorage) RemoveBucket(bucket string) error {
 	for {
 		result, err := o.client.ListObjectsV2(ctx, listInput)
 		if err != nil {
-			zap.L().Error("Failed to list objects", zap.String("bucket", actualBucket), zap.Error(err))
+			common.Error("Failed to list objects", err, zap.String("bucket", actualBucket))
 			return err
 		}
 
 		for _, obj := range result.Contents {
-			_, err := o.client.DeleteObject(ctx, &s3.DeleteObjectInput{
+			if _, err = o.client.DeleteObject(ctx, &s3.DeleteObjectInput{
 				Bucket: aws.String(actualBucket),
 				Key:    obj.Key,
-			})
-			if err != nil {
-				zap.L().Error("Failed to delete object", zap.String("bucket", actualBucket), zap.Error(err))
+			}); err != nil {
+				common.Error("Failed to delete object", err, zap.String("bucket", actualBucket))
 			}
 		}
 
@@ -345,59 +159,25 @@ func (o *OSSStorage) RemoveBucket(bucket string) error {
 	}
 
 	// Delete bucket
-	_, err := o.client.DeleteBucket(ctx, &s3.DeleteBucketInput{
+	if _, err := o.client.DeleteBucket(ctx, &s3.DeleteBucketInput{
 		Bucket: aws.String(actualBucket),
-	})
-	if err != nil {
-		zap.L().Error("Failed to delete bucket", zap.String("bucket", actualBucket), zap.Error(err))
+	}); err != nil {
+		common.Error("Failed to delete bucket", err, zap.String("bucket", actualBucket))
 		return err
 	}
 
 	return nil
 }
 
-// Copy copies an object from source to destination
-func (o *OSSStorage) Copy(srcBucket, srcPath, destBucket, destPath string) bool {
-	srcBucket, srcPath = o.resolveBucketAndPath(srcBucket, srcPath)
-	destBucket, destPath = o.resolveBucketAndPath(destBucket, destPath)
-
-	ctx := context.Background()
-
-	copySource := fmt.Sprintf("%s/%s", srcBucket, srcPath)
-
-	_, err := o.client.CopyObject(ctx, &s3.CopyObjectInput{
-		Bucket:     aws.String(destBucket),
-		Key:        aws.String(destPath),
-		CopySource: aws.String(copySource),
-	})
-	if err != nil {
-		zap.L().Error("Failed to copy object", zap.String("src", copySource), zap.String("dest", fmt.Sprintf("%s/%s", destBucket, destPath)), zap.Error(err))
-		return false
+// RemoveEmptyBucket removes a physical bucket only when it is empty. In
+// shared-bucket mode a logical bucket cannot be removed at all.
+func (o *OSSStorage) RemoveEmptyBucket(ctx context.Context, bucket string) error {
+	if o.bucket != "" {
+		return fmt.Errorf("cannot remove logical OSS bucket %s: shared bucket mode does not isolate objects by logical bucket", bucket)
 	}
-
-	return true
-}
-
-// Move moves an object from source to destination
-func (o *OSSStorage) Move(srcBucket, srcPath, destBucket, destPath string) bool {
-	if o.Copy(srcBucket, srcPath, destBucket, destPath) {
-		if err := o.Remove(srcBucket, srcPath); err != nil {
-			zap.L().Error("Failed to remove source object after copy", zap.String("bucket", srcBucket), zap.String("key", srcPath), zap.Error(err))
-			return false
-		}
-		return true
+	_, err := o.client.DeleteBucket(ctx, &s3.DeleteBucketInput{Bucket: aws.String(bucket)})
+	if isS3NotFound(err) {
+		return nil
 	}
-	return false
-}
-
-// Helper functions
-func isOSSNotFound(err error) bool {
-	if err == nil {
-		return false
-	}
-	var apiErr smithy.APIError
-	if errors.As(err, &apiErr) {
-		return apiErr.ErrorCode() == "NotFound" || apiErr.ErrorCode() == "404" || apiErr.ErrorCode() == "NoSuchKey"
-	}
-	return false
+	return err
 }

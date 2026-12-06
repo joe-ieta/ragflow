@@ -3,6 +3,7 @@ import { useTranslate } from '@/hooks/common-hooks';
 import {
   useFetchChatList,
   useFetchSessionList,
+  useGetChatSearchParams,
 } from '@/hooks/use-chat-request';
 import { IConversation } from '@/interfaces/database/chat';
 import { generateConversationId } from '@/utils/chat';
@@ -15,7 +16,7 @@ export const useFindPrologueFromDialogList = () => {
   const { data } = useFetchChatList();
 
   const prologue = useMemo(() => {
-    return data.chats.find((x) => x.id === dialogId)?.prompt_config?.prologue;
+    return data?.chats.find((x) => x.id === dialogId)?.prompt_config?.prologue;
   }, [dialogId, data]);
 
   return prologue;
@@ -27,17 +28,25 @@ export const useSelectDerivedConversationList = () => {
   const [list, setList] = useState<Array<IConversation>>([]);
   const {
     data: conversationList,
+    total,
     loading,
+    loadingMore,
+    handleScroll,
     handleInputChange,
     searchString,
+    setSearchString,
   } = useFetchSessionList();
 
   const { id: dialogId } = useParams();
   const prologue = useFindPrologueFromDialogList();
   const { setConversationBoth } = useChatUrlParams();
+  const { isNew } = useGetChatSearchParams();
 
   const addTemporaryConversation = useCallback(() => {
     const conversationId = generateConversationId();
+    // Clear the search keyword, otherwise the newly created session will be
+    // filtered out by the search after it is persisted and refetched.
+    setSearchString('');
     setList((pre) => {
       if (dialogId) {
         setConversationBoth(conversationId, 'true');
@@ -61,7 +70,14 @@ export const useSelectDerivedConversationList = () => {
 
       return pre;
     });
-  }, [dialogId, setConversationBoth, t, prologue, conversationList]);
+  }, [
+    dialogId,
+    setConversationBoth,
+    t,
+    prologue,
+    conversationList,
+    setSearchString,
+  ]);
 
   const removeTemporaryConversation = useCallback((conversationId: string) => {
     setList((prevList) => {
@@ -71,17 +87,24 @@ export const useSelectDerivedConversationList = () => {
     });
   }, []);
 
-  // When you first enter the page, select the top conversation card
-
   useEffect(() => {
-    setList([...conversationList]);
-  }, [conversationList]);
+    setList((previous) => [
+      ...previous.filter(
+        (session) =>
+          session.is_new && session.chat_id === dialogId && isNew === 'true',
+      ),
+      ...conversationList,
+    ]);
+  }, [conversationList, dialogId, isNew]);
 
   return {
     list,
+    total,
     addTemporaryConversation,
     removeTemporaryConversation,
     loading,
+    loadingMore,
+    handleScroll,
     handleInputChange,
     searchString,
   };

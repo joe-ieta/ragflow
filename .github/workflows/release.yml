@@ -24,29 +24,23 @@ concurrency:
 
 jobs:
   prepare:
-    runs-on: [ "self-hosted", "ragflow-release" ]
+    runs-on: ubuntu-24.04
     outputs:
       release_tag: ${{ steps.release.outputs.release_tag }}
       prerelease: ${{ steps.release.outputs.prerelease }}
 
     steps:
-      - name: Ensure workspace ownership
-        run: echo "chown -R ${USER} ${GITHUB_WORKSPACE}" && sudo chown -R ${USER} ${GITHUB_WORKSPACE}
-
       # https://github.com/actions/checkout/blob/v6/README.md
+      # Keep `token` so the move-mutable-tag step (schedule/nightly) can
+      # `git push -f` via the persisted GITHUB_TOKEN (persist-credentials
+      # defaults to true). Workflow-level `permissions: contents: write`
+      # grants the push.
       - name: Check out code
         uses: actions/checkout@v6
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}  # Use the secret as an environment variable
+          token: ${{ secrets.GITHUB_TOKEN }}
           fetch-depth: 0
           fetch-tags: true
-
-      # https://github.com/actions/setup-go
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
 
       - name: Prepare release metadata
         id: release
@@ -94,53 +88,28 @@ jobs:
           - goos: linux
             goarch: amd64
             runner: ubuntu-24.04
-            native_asset: native-linux-x86_64.tar.gz
           - goos: linux
             goarch: arm64
             runner: ubuntu-24.04-arm
-            native_asset: native-linux-aarch64.tar.gz
           - goos: darwin
             goarch: amd64
             runner: macos-15-intel
-            native_asset: native-macos-x86_64.tar.gz
           - goos: darwin
             goarch: arm64
-            runner: macos-14
-            native_asset: native-macos-aarch64.tar.gz
+            runner: macos-15
           - goos: windows
             goarch: amd64
             runner: windows-latest
-            native_asset: native-windows-x86_64.zip
-            msystem: CLANG64
-            rust_target: x86_64-pc-windows-gnullvm
-            msys2_packages: >-
-              mingw-w64-clang-x86_64-clang
-              mingw-w64-clang-x86_64-lld
-              mingw-w64-clang-x86_64-cmake
-              mingw-w64-clang-x86_64-ninja
-              mingw-w64-clang-x86_64-pcre2
-              mingw-w64-clang-x86_64-pkgconf
             output_ext: .exe
           - goos: windows
             goarch: arm64
             runner: windows-11-arm
-            native_asset: native-windows-aarch64.zip
-            msystem: CLANGARM64
-            rust_target: aarch64-pc-windows-gnullvm
-            msys2_packages: >-
-              mingw-w64-clang-aarch64-clang
-              mingw-w64-clang-aarch64-lld
-              mingw-w64-clang-aarch64-cmake
-              mingw-w64-clang-aarch64-ninja
-              mingw-w64-clang-aarch64-pcre2
-              mingw-w64-clang-aarch64-pkgconf
             output_ext: .exe
     runs-on: ${{ matrix.runner }}
     env:
       CLI_NAME: ragflow-cli
       CLI_MAIN: ./cmd/ragflow-cli.go
       DIST_DIR: dist/cli
-      OFFICE_OXIDE_VERSION: "0.1.2"
       RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
 
     steps:
@@ -159,249 +128,7 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Install Unix native build dependencies
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          if [[ "${{ matrix.goos }}" == "linux" ]]; then
-            sudo apt-get update
-            sudo apt-get install -y build-essential libpcre2-dev libsimde-dev pkg-config python3-pip
-          elif [[ "${{ matrix.goos }}" == "darwin" ]]; then
-            brew list pcre2 >/dev/null 2>&1 || brew install pcre2
-            brew list simde >/dev/null 2>&1 || brew install simde
-          fi
-
-          python3 -m pip install --user --upgrade 'cmake>=4.0,<5' || \
-            python3 -m pip install --user --break-system-packages --upgrade 'cmake>=4.0,<5'
-          python_user_base="$(python3 -m site --user-base)"
-          echo "${python_user_base}/bin" >> "${GITHUB_PATH}"
-          export PATH="${python_user_base}/bin:${PATH}"
-          cmake --version
-
-      - name: Download office_oxide native library
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          OFFICE_OXIDE_PREFIX="${RUNNER_TEMP}/office_oxide"
-          OFFICE_OXIDE_URL="https://github.com/yfedoseev/office_oxide/releases/download/v${OFFICE_OXIDE_VERSION}/${{ matrix.native_asset }}"
-
-          mkdir -p "${OFFICE_OXIDE_PREFIX}"
-          curl -fsSL "${OFFICE_OXIDE_URL}" -o "${RUNNER_TEMP}/${{ matrix.native_asset }}"
-          tar xzf "${RUNNER_TEMP}/${{ matrix.native_asset }}" -C "${OFFICE_OXIDE_PREFIX}"
-
-          test -f "${OFFICE_OXIDE_PREFIX}/include/office_oxide_c/office_oxide.h"
-          test -f "${OFFICE_OXIDE_PREFIX}/lib/liboffice_oxide.a"
-          ln -sf "office_oxide_c/office_oxide.h" "${OFFICE_OXIDE_PREFIX}/include/office_oxide.h"
-          test -f "${OFFICE_OXIDE_PREFIX}/include/office_oxide.h"
-
-          echo "OFFICE_OXIDE_PREFIX=${OFFICE_OXIDE_PREFIX}" >> "${GITHUB_ENV}"
-
-      - name: Set up MSYS2
-        if: runner.os == 'Windows'
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: ${{ matrix.msystem }}
-          update: true
-          install: ${{ matrix.msys2_packages }}
-          path-type: inherit
-
-      - name: Install Windows SIMDe headers
-        if: runner.os == 'Windows'
-        shell: msys2 {0}
-        run: |
-          set -euo pipefail
-
-          simde_dir="$(cygpath -u "${RUNNER_TEMP}")/simde"
-          simde_archive="$(cygpath -u "${RUNNER_TEMP}")/simde-v0.8.2.tar.gz"
-          github_env="$(cygpath -u "${GITHUB_ENV}")"
-
-          rm -rf "${simde_dir}"
-          mkdir -p "${simde_dir}"
-          curl -fsSL "https://github.com/simd-everywhere/simde/archive/refs/tags/v0.8.2.tar.gz" -o "${simde_archive}"
-          tar xzf "${simde_archive}" -C "${simde_dir}" --strip-components=1
-
-          test -f "${simde_dir}/simde/x86/sse4.1.h"
-
-          # Install SIMDe headers into the MSYS2 toolchain include directory.
-          # CMake/Ninja invokes clang-scan-deps as a Windows-native executable;
-          # a POSIX-style include path like /c/a/_temp/simde may not be resolved
-          # there, so keep the headers under ${MINGW_PREFIX}/include instead.
-          rm -rf "${MINGW_PREFIX}/include/simde"
-          cp -R "${simde_dir}/simde" "${MINGW_PREFIX}/include/simde"
-          test -f "${MINGW_PREFIX}/include/simde/x86/sse4.1.h"
-
-      - name: Configure Windows C compiler
-        if: runner.os == 'Windows'
-        shell: msys2 {0}
-        run: |
-          set -euo pipefail
-
-          cc_path="$(command -v clang.exe 2>/dev/null || command -v clang)"
-          cxx_path="$(command -v clang++.exe 2>/dev/null || command -v clang++)"
-
-          if [[ ! -f "${cc_path}" && -f "${cc_path}.exe" ]]; then
-            cc_path="${cc_path}.exe"
-          fi
-          if [[ ! -f "${cxx_path}" && -f "${cxx_path}.exe" ]]; then
-            cxx_path="${cxx_path}.exe"
-          fi
-          test -f "${cc_path}"
-          test -f "${cxx_path}"
-
-          cc="$(cygpath -m "${cc_path}")"
-          cxx="$(cygpath -m "${cxx_path}")"
-          github_env="$(cygpath -u "${GITHUB_ENV}")"
-
-          pcre2_libdir="$(pkg-config --variable=libdir libpcre2-8)"
-          pcre2_includedir="$(pkg-config --variable=includedir libpcre2-8)"
-
-          echo "CC=${cc}" >> "${github_env}"
-          echo "CXX=${cxx}" >> "${github_env}"
-          echo "PCRE2_LIBDIR=$(cygpath -m "${pcre2_libdir}")" >> "${github_env}"
-          echo "PCRE2_INCLUDEDIR=$(cygpath -m "${pcre2_includedir}")" >> "${github_env}"
-
-          echo "Resolved MSYS2 clang: ${cc}"
-          "${cc_path}" --version
-          echo "Resolved MSYS2 clang++: ${cxx}"
-          "${cxx_path}" --version
-
-      - name: Set up Rust for Windows office_oxide staticlib
-        if: runner.os == 'Windows'
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.rust_target }}
-
-      - name: Build office_oxide native library for Windows GNU ABI
-        if: runner.os == 'Windows'
-        shell: msys2 {0}
-        run: |
-          set -euo pipefail
-
-          office_oxide_prefix="$(cygpath -u "${RUNNER_TEMP}")/office_oxide"
-          office_oxide_src="$(cygpath -u "${RUNNER_TEMP}")/office_oxide-src"
-          archive_path="$(cygpath -u "${RUNNER_TEMP}")/office_oxide-v${OFFICE_OXIDE_VERSION}.tar.gz"
-          github_env="$(cygpath -u "${GITHUB_ENV}")"
-
-          rm -rf "${office_oxide_prefix}" "${office_oxide_src}"
-          mkdir -p "${office_oxide_prefix}/include/office_oxide_c" "${office_oxide_prefix}/lib" "${office_oxide_src}"
-
-          curl -fsSL "https://github.com/yfedoseev/office_oxide/archive/refs/tags/v${OFFICE_OXIDE_VERSION}.tar.gz" -o "${archive_path}"
-          tar xzf "${archive_path}" -C "${office_oxide_src}" --strip-components=1
-
-          cd "${office_oxide_src}"
-
-          cc_path="$(command -v clang.exe 2>/dev/null || command -v clang)"
-          cxx_path="$(command -v clang++.exe 2>/dev/null || command -v clang++)"
-          if [[ ! -f "${cc_path}" && -f "${cc_path}.exe" ]]; then
-            cc_path="${cc_path}.exe"
-          fi
-          if [[ ! -f "${cxx_path}" && -f "${cxx_path}.exe" ]]; then
-            cxx_path="${cxx_path}.exe"
-          fi
-          test -f "${cc_path}"
-          test -f "${cxx_path}"
-
-          export CC="${cc_path}"
-          export CXX="${cxx_path}"
-          export AR="$(command -v llvm-ar || command -v ar)"
-          export CARGO_BUILD_TARGET="${{ matrix.rust_target }}"
-          export RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-fuse-ld=lld"
-
-          case "${{ matrix.rust_target }}" in
-            x86_64-pc-windows-gnullvm)
-              export CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER="${CC}"
-              export CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_AR="${AR}"
-              ;;
-            aarch64-pc-windows-gnullvm)
-              export CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_LINKER="${CC}"
-              export CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_AR="${AR}"
-              ;;
-            *)
-              echo "Unsupported Rust target: ${{ matrix.rust_target }}"
-              exit 1
-              ;;
-          esac
-
-          # The release workflow only needs the static archive for cgo.
-          # Building cdylib on Windows pulls in extra MinGW runtime libraries,
-          # which can fail under the CLANG64/CLANGARM64 environments.
-          perl -0pi -e 's/crate-type\s*=\s*\[[^\]]+\]/crate-type = ["staticlib"]/s' Cargo.toml
-
-          cargo build --release --lib --target "${CARGO_BUILD_TARGET}" --no-default-features
-
-          cp "include/office_oxide_c/office_oxide.h" "${office_oxide_prefix}/include/office_oxide_c/office_oxide.h"
-          cp "include/office_oxide_c/office_oxide.h" "${office_oxide_prefix}/include/office_oxide.h"
-          cp "target/${CARGO_BUILD_TARGET}/release/liboffice_oxide.a" "${office_oxide_prefix}/lib/liboffice_oxide.a"
-
-          test -f "${office_oxide_prefix}/include/office_oxide_c/office_oxide.h"
-          test -f "${office_oxide_prefix}/include/office_oxide.h"
-          test -f "${office_oxide_prefix}/lib/liboffice_oxide.a"
-
-          echo "OFFICE_OXIDE_PREFIX=$(cygpath -m "${office_oxide_prefix}")" >> "${github_env}"
-
-      - name: Build rag tokenizer native library
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          cmake_args=(
-            -S internal/binding/cpp
-            -B internal/binding/cpp/cmake-build-release
-            -DCMAKE_BUILD_TYPE=Release
-          )
-
-          if [[ "${{ matrix.goos }}" == "darwin" ]]; then
-            simde_prefix="$(brew --prefix simde)"
-            pcre2_prefix="$(brew --prefix pcre2)"
-            cmake_args+=(
-              -DCMAKE_PREFIX_PATH="${pcre2_prefix};${simde_prefix}"
-              -DCMAKE_C_FLAGS="-I${simde_prefix}/include"
-              -DCMAKE_CXX_FLAGS="-I${simde_prefix}/include"
-            )
-          fi
-
-          cmake "${cmake_args[@]}"
-          cmake --build internal/binding/cpp/cmake-build-release --target rag_tokenizer_c_api --parallel
-
-          test -f internal/binding/cpp/cmake-build-release/librag_tokenizer_c_api.a
-
-      - name: Build rag tokenizer native library
-        if: runner.os == 'Windows'
-        shell: msys2 {0}
-        run: |
-          set -euo pipefail
-
-          cc_path="$(command -v clang.exe 2>/dev/null || command -v clang)"
-          cxx_path="$(command -v clang++.exe 2>/dev/null || command -v clang++)"
-
-          if [[ ! -f "${cc_path}" && -f "${cc_path}.exe" ]]; then
-            cc_path="${cc_path}.exe"
-          fi
-          if [[ ! -f "${cxx_path}" && -f "${cxx_path}.exe" ]]; then
-            cxx_path="${cxx_path}.exe"
-          fi
-          test -f "${cc_path}"
-          test -f "${cxx_path}"
-
-          test -f "${MINGW_PREFIX}/include/simde/x86/sse4.1.h"
-
-          cmake -S internal/binding/cpp -B internal/binding/cpp/cmake-build-release -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER="$(cygpath -m "${cc_path}")" \
-            -DCMAKE_CXX_COMPILER="$(cygpath -m "${cxx_path}")" \
-            -DCMAKE_C_FLAGS="-I${MINGW_PREFIX}/include" \
-            -DCMAKE_CXX_FLAGS="-I${MINGW_PREFIX}/include"
-
-          cmake --build internal/binding/cpp/cmake-build-release --target rag_tokenizer_c_api --parallel
-
-          test -f internal/binding/cpp/cmake-build-release/librag_tokenizer_c_api.a
-
-      - name: Build Go CLI release binaries
+      - name: Build Go CLI release binaries on non-Windows
         if: runner.os != 'Windows'
         shell: bash
         run: |
@@ -424,27 +151,7 @@ jobs:
           output="${DIST_DIR}/${CLI_NAME}-${RELEASE_TAG}-${{ matrix.goos }}-${{ matrix.goarch }}"
           echo "Building ${{ matrix.goos }}/${{ matrix.goarch }} -> ${output}"
 
-          case "${{ matrix.goos }}" in
-            linux)
-              cgo_ldflags="${OFFICE_OXIDE_PREFIX}/lib/liboffice_oxide.a -lm -ldl -lpthread"
-              ;;
-            darwin)
-              cgo_ldflags="${OFFICE_OXIDE_PREFIX}/lib/liboffice_oxide.a"
-              ;;
-            *)
-              echo "::error::Unsupported Unix target: ${{ matrix.goos }}"
-              exit 1
-              ;;
-          esac
-          cgo_cflags="-I${OFFICE_OXIDE_PREFIX}/include -I${OFFICE_OXIDE_PREFIX}/include/office_oxide_c"
-
-          echo "office_oxide prefix: ${OFFICE_OXIDE_PREFIX}"
-          echo "CGO_CFLAGS: ${cgo_cflags}"
-          echo "CGO_LDFLAGS: ${cgo_ldflags}"
-
-          CGO_ENABLED=1 \
-          CGO_CFLAGS="${cgo_cflags}" \
-          CGO_LDFLAGS="${cgo_ldflags}" \
+          CGO_ENABLED=0 \
           GOOS="${{ matrix.goos }}" \
           GOARCH="${{ matrix.goarch }}" \
           go build \
@@ -455,16 +162,7 @@ jobs:
 
           chmod +x "${output}"
 
-          if [[ "${{ matrix.goos }}" == "linux" ]] && command -v ldd >/dev/null 2>&1; then
-            if ldd "${output}" 2>&1 | grep -q "liboffice_oxide"; then
-              echo "::error::linux CLI unexpectedly links liboffice_oxide dynamically"
-              ldd "${output}" || true
-              exit 1
-            fi
-            echo "Verified linux CLI does not require liboffice_oxide.so at runtime"
-          fi
-
-      - name: Build Go CLI release binaries
+      - name: Build Go CLI release binaries on Windows
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -478,45 +176,9 @@ jobs:
           $output = Join-Path $env:DIST_DIR "${env:CLI_NAME}-${env:RELEASE_TAG}-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.output_ext }}"
           Write-Host "Building ${{ matrix.goos }}/${{ matrix.goarch }} -> $output"
 
-          $officeOxidePrefix = $env:OFFICE_OXIDE_PREFIX -replace "\\", "/"
-          $cc = $env:CC
-          if ([string]::IsNullOrWhiteSpace($cc)) {
-            Write-Error "CC is not set"
-            exit 1
-          }
-          if (-not (Test-Path $cc)) {
-            Write-Error "C compiler does not exist: $cc"
-            exit 1
-          }
-          if (-not (Test-Path "${officeOxidePrefix}/lib/liboffice_oxide.a")) {
-            Write-Error "liboffice_oxide.a does not exist: ${officeOxidePrefix}/lib/liboffice_oxide.a"
-            exit 1
-          }
-          if (-not (Test-Path "internal/binding/cpp/cmake-build-release/librag_tokenizer_c_api.a")) {
-            Write-Error "librag_tokenizer_c_api.a does not exist"
-            exit 1
-          }
-          if ([string]::IsNullOrWhiteSpace($env:PCRE2_LIBDIR) -or -not (Test-Path $env:PCRE2_LIBDIR)) {
-            Write-Error "PCRE2_LIBDIR is not set or does not exist: $env:PCRE2_LIBDIR"
-            exit 1
-          }
-
-          $ragTokenizerLib = (Resolve-Path "internal/binding/cpp/cmake-build-release/librag_tokenizer_c_api.a").Path -replace '\\', '/'
-          $pcre2LibDir = $env:PCRE2_LIBDIR -replace '\\', '/'
-          $pcre2IncludeDir = $env:PCRE2_INCLUDEDIR -replace '\\', '/'
-
-          $env:CGO_ENABLED = "1"
-          $env:CC = $cc
-          $env:CGO_CFLAGS = "-I${officeOxidePrefix}/include -I${officeOxidePrefix}/include/office_oxide_c -I${pcre2IncludeDir}"
-          $env:CGO_LDFLAGS = "${officeOxidePrefix}/lib/liboffice_oxide.a ${ragTokenizerLib} -L${pcre2LibDir} -lpcre2-8 -lc++ -static -static-libgcc -static-libstdc++ -lws2_32 -lbcrypt -lntdll -luserenv -ladvapi32"
+          $env:CGO_ENABLED = "0"
           $env:GOOS = "${{ matrix.goos }}"
           $env:GOARCH = "${{ matrix.goarch }}"
-
-          Write-Host "CC: $env:CC"
-          & $env:CC --version
-          Write-Host "office_oxide prefix: $officeOxidePrefix"
-          Write-Host "CGO_CFLAGS: $env:CGO_CFLAGS"
-          Write-Host "CGO_LDFLAGS: $env:CGO_LDFLAGS"
 
           go build `
             -trimpath `
@@ -535,17 +197,13 @@ jobs:
     needs:
       - prepare
       - build_cli
-    runs-on: [ "self-hosted", "ragflow-release" ]
+    runs-on: ubuntu-24.04
 
     steps:
-      - name: Ensure workspace ownership
-        run: echo "chown -R ${USER} ${GITHUB_WORKSPACE}" && sudo chown -R ${USER} ${GITHUB_WORKSPACE}
-
       # https://github.com/actions/checkout/blob/v6/README.md
       - name: Check out code
         uses: actions/checkout@v6
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
           fetch-depth: 0
           fetch-tags: true
 
@@ -584,40 +242,206 @@ jobs:
             tools/scripts/install.sh
             tools/scripts/install.ps1
 
-  release:
+  # Publish the ragflow Python SDK to PyPI. Runs on a GitHub-hosted runner so
+  # it no longer depends on the self-hosted release runner. Only stable v* tags
+  # (not nightly/prerelease) publish, gated by the `if` on this job.
+  publish_sdk:
     needs:
       - prepare
-      - publish_cli_assets
-    runs-on: [ "self-hosted", "ragflow-release" ]
-    env:
-      RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
-
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
     steps:
-      - name: Ensure workspace ownership
-        run: echo "chown -R ${USER} ${GITHUB_WORKSPACE}" && sudo chown -R ${USER} ${GITHUB_WORKSPACE}
-
       # https://github.com/actions/checkout/blob/v6/README.md
       - name: Check out code
         uses: actions/checkout@v6
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
           fetch-depth: 0
           fetch-tags: true
 
-      - name: Build and push image
-        run: |
-          sudo docker login --username infiniflow --password-stdin <<< ${{ secrets.DOCKERHUB_TOKEN }}
-          sudo docker build -t infiniflow/ragflow:${RELEASE_TAG} -f Dockerfile .
-          sudo docker tag infiniflow/ragflow:${RELEASE_TAG} infiniflow/ragflow:latest
-          sudo docker push infiniflow/ragflow:${RELEASE_TAG}
-          sudo docker push infiniflow/ragflow:latest
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
 
       - name: Build and push ragflow-sdk
-        if: startsWith(github.ref, 'refs/tags/v')
         run: |
           cd sdk/python && uv build && uv publish --token ${{ secrets.PYPI_API_TOKEN }}
 
-      - name: Build and push ragflow-cli
-        if: startsWith(github.ref, 'refs/tags/v')
+  # Build the linux/amd64 image on a GitHub-hosted runner, mirroring
+  # `build-arm64`. Pushes the version tag (amd64-only) so amd64 pulls always
+  # work even if the ARM64 job fails. The arch-specific -amd64/:amd64 tags are
+  # intermediate only: the `build-arm64` job creates the public multi-arch
+  # manifest list and then deletes them from Docker Hub, leaving only the
+  # version/latest/nightly dual-structure tags.
+  build-amd64:
+    needs:
+      - prepare
+    runs-on: ubuntu-24.04
+    env:
+      RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: infiniflow
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push amd64 image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: true
+          # Disable build attestations (provenance/SBOM) for the same reason as
+          # build-arm64: keep a clean manifest so the multi-arch index merged
+          # below contains only amd64 + arm64 image manifests.
+          provenance: false
+          sbom: false
+          # Use a Go proxy that is reliable from GitHub-hosted runners; the
+          # Dockerfile default (goproxy.cn) is flaky here (HTTP/2 GOAWAY).
+          build-args: |
+            GOPROXY=https://proxy.golang.org,direct
+          tags: |
+            infiniflow/ragflow:${{ needs.prepare.outputs.release_tag }}-amd64
+            infiniflow/ragflow:${{ needs.prepare.outputs.release_tag }}
+
+  # Build the linux/arm64 image on a GitHub-hosted ARM64 runner and merge it
+  # with the amd64 image (pushed by the `build-amd64` job above) into a single
+  # multi-arch manifest list for infiniflow/ragflow:${RELEASE_TAG} and :latest,
+  # so `docker pull infiniflow/ragflow:${RELEASE_TAG}` resolves per-arch on both
+  # platforms. Runs after `build-amd64` so the amd64 -amd64 tag exists.
+  # After the manifest is published, the intermediate -amd64/-arm64 tags are
+  # deleted from Docker Hub, leaving only the dual-structure tags
+  # (${RELEASE_TAG}, :latest for stable, or :nightly).
+  build-arm64:
+    needs:
+      - build-amd64
+      - prepare
+    runs-on: ubuntu-24.04-arm
+    env:
+      RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+      PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: infiniflow
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push arm64 image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/arm64
+          push: true
+          # Disable build attestations (provenance/SBOM). build-push-action v6
+          # otherwise attaches an application/vnd.docker.attestation.manifest.v1+json
+          # artifact to the image. That artifact is not supported by some registries
+          # (e.g. Alibaba Cloud personal OCR), and skopeo sync then fails with
+          # "unsupported image-specific operation on artifact with type
+          # application/vnd.docker.attestation.manifest.v1+json". Disabling it keeps
+          # the pushed image a clean manifest so the multi-arch index merged below
+          # contains only amd64 + arm64 image manifests.
+          provenance: false
+          sbom: false
+          # Use a Go proxy that is reliable from GitHub-hosted runners; the
+          # Dockerfile default (goproxy.cn) is flaky here (HTTP/2 GOAWAY).
+          build-args: |
+            GOPROXY=https://proxy.golang.org,direct
+          tags: |
+            infiniflow/ragflow:${{ needs.prepare.outputs.release_tag }}-arm64
+
+      # Create/upgrade the public multi-arch tags now that both arch-specific
+      # images (-amd64 from the `build-amd64` job, -arm64 from this job) are
+      # pushed. :${RELEASE_TAG} was already pushed amd64-only by the build-amd64
+      # job (so amd64 pulls always work); this upgrades it to multi-arch.
+      # :latest is created here for the first time this release (it is NOT pushed
+      # by the build-amd64 job), so the previous, possibly multi-arch, :latest is
+      # never overwritten with an amd64-only image before ARM64 is ready. Both
+      # :${RELEASE_TAG} and :latest are assembled from this run's release-specific
+      # -amd64/-arm64 tags, so overlapping runs for other refs cannot race on the
+      # shared mutable amd64/arm64 tags.
+      - name: Create multi-arch manifest
         run: |
-          cd admin/client && uv build && uv publish --token ${{ secrets.PYPI_API_TOKEN }}
+          docker buildx imagetools create --tag infiniflow/ragflow:${RELEASE_TAG} \
+            infiniflow/ragflow:${RELEASE_TAG}-amd64 \
+            infiniflow/ragflow:${RELEASE_TAG}-arm64
+          # Only stable (non-prerelease) v* tags should move the mutable :latest
+          # tag. Nightly and prerelease builds keep their own version tag but must
+          # not overwrite the stable :latest.
+          if [ "${PRERELEASE}" != "true" ]; then
+            docker buildx imagetools create --tag infiniflow/ragflow:latest \
+              infiniflow/ragflow:${RELEASE_TAG}-amd64 \
+              infiniflow/ragflow:${RELEASE_TAG}-arm64
+          else
+            echo "RELEASE_TAG=${RELEASE_TAG} is a prerelease/nightly build; skipping :latest update."
+          fi
+
+      # The -amd64/-arm64 single-arch tags are intermediate steps used to assemble
+      # the multi-arch manifest above. They are release-specific, so no other
+      # workflow run references them. Delete them from Docker Hub so the published
+      # repository exposes only the dual-structure tags (${RELEASE_TAG}, :latest
+      # for stable, or :nightly). The Docker Hub tag-delete API removes the tag
+      # name while keeping the manifest referenced by the multi-arch index, so the
+      # public tags stay intact for per-arch pulls.
+      - name: Remove intermediate per-arch tags
+        env:
+          DH_USER: infiniflow
+          DH_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          JWT=$(curl -fsS -X POST -H "Content-Type: application/json" \
+            -d "{\"username\":\"${DH_USER}\",\"password\":\"${DH_TOKEN}\"}" \
+            https://hub.docker.com/v2/users/login/ | jq -r .token) || true
+          if [ -z "${JWT}" ] || [ "${JWT}" = "null" ]; then
+            echo "::error::Failed to obtain Docker Hub JWT; check DOCKERHUB_TOKEN can authenticate to the Hub API"
+            exit 1
+          fi
+          FAILED_TAGS=""
+          delete_tag() {
+            local tag="$1"
+            # Capture the HTTP status instead of failing on 404 (-f would make
+            # curl exit non-zero on 404 and abort the step under set -e). A tag
+            # that was never pushed is fine; only real failures should surface.
+            local code
+            code=$(curl -sS -o /dev/null -w "%{http_code}" -X DELETE \
+              -H "Authorization: JWT ${JWT}" \
+              "https://hub.docker.com/v2/repositories/${DH_USER}/ragflow/tags/${tag}/" \
+              || echo "000")
+            case "${code}" in
+              200|202|204)
+                echo "Deleted Docker Hub tag: ${tag}"
+                ;;
+              404)
+                echo "Docker Hub tag already absent: ${tag}"
+                ;;
+              *)
+                echo "::warning::Failed to delete Docker Hub tag ${tag} (HTTP ${code})"
+                FAILED_TAGS="${FAILED_TAGS} ${tag}"
+                ;;
+            esac
+          }
+          delete_tag "${RELEASE_TAG}-amd64"
+          delete_tag "${RELEASE_TAG}-arm64"
+          if [ -n "${FAILED_TAGS}" ]; then
+            echo "::warning::Some intermediate tags could not be removed and may linger on Docker Hub:${FAILED_TAGS}"
+          fi
+

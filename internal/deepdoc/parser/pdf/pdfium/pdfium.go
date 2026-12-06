@@ -1,3 +1,5 @@
+//go:build cgo
+
 // Package pdfium renders PDF pages using libpdfium (statically linked
 // at build time via CGO_LDFLAGS). It exists solely to replace pdf_oxide's
 // RenderPageRaw for use cases where image quality matters for downstream
@@ -43,6 +45,8 @@ extern int            FPDFDest_GetDestPageIndex(FPDF_DOCUMENT document, FPDF_DES
 */
 import "C"
 import (
+	"context"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -50,90 +54,141 @@ import (
 	"sync"
 	"unicode/utf16"
 	"unsafe"
+
+	pdfsync "ragflow/internal/deepdoc/parser/pdf/pdfsync"
+	doctype "ragflow/internal/deepdoc/parser/type"
 )
 
-// Outline represents one entry in a PDF document outline (table of contents).
-type Outline struct {
-	Title      string
-	Level      int
-	PageNumber int // 1-indexed, matching Python
-}
-
 var initOnce sync.Once
-
-// pdfiumMu serializes all pdfium C API access. pdfium is NOT thread-safe —
-// concurrent calls to FPDF_LoadPage / FPDF_RenderPageBitmap corrupt the
-// global heap, causing SIGSEGV. See TestPdfiumConcurrentSafety.
-var pdfiumMu sync.Mutex
 
 // Init initializes the PDFium library. Safe to call multiple times.
 func Init() { initOnce.Do(func() { C.FPDF_InitLibrary() }) }
 
-// PageSize returns the page dimensions in PDF points (1/72 inch) as seen
-// after rotation.  For a page with /Rotate 90 on A4, this returns ~842×595
-// (swapped from the MediaBox 595×842).  The call is cheap — it opens the
-// document and page, reads dimensions, then closes.
-func PageSize(pdfData []byte, pageIdx int) (width, height float64, err error) {
-	Init()
-	pdfiumMu.Lock()
-	defer pdfiumMu.Unlock()
-	_, _, pw, ph, closeAll, err := openPage(pdfData, pageIdx)
-	if err != nil {
-		return 0, 0, err
-	}
-	closeAll()
-	return pw, ph, nil
+// PageSize returns the post-rotation page dimensions in PDF points.
+func PageSize(pdfData []byte, pageIdx int) (float64, float64, error) {
+	sizes, _, err := PageSizes(context.Background(), pdfData, []int{pageIdx})
+	size := sizes[pageIdx]
+	return size[0], size[1], err
+}
+
+// PageSizes reads requested zero-based pages from one open document. Failed
+// pages are omitted; valid sizes and the document page count remain available.
+func PageSizes(ctx context.Context, pdfData []byte, pageIndexes []int) (sizes map[int][2]float64, count int, err error) {
+	pdfsync.With(func() {
+		if err = ctx.Err(); err != nil {
+			return
+		}
+		Init()
+		data := C.CBytes(pdfData)
+		defer C.free(data)
+		doc := C.FPDF_LoadMemDocument(data, C.int(len(pdfData)), nil)
+		if doc == nil {
+			err = fmt.Errorf("pdfium: FPDF_LoadMemDocument returned nil")
+			return
+		}
+		defer C.FPDF_CloseDocument(doc)
+		count = int(C.FPDF_GetPageCount(doc))
+		sizes = make(map[int][2]float64, len(pageIndexes))
+		for _, index := range pageIndexes {
+			if cancelErr := ctx.Err(); cancelErr != nil {
+				err = errors.Join(err, cancelErr)
+				return
+			}
+			if index < 0 || index >= count {
+				err = errors.Join(err, fmt.Errorf("pdfium: page index %d out of range [0,%d)", index, count))
+				continue
+			}
+			if _, ok := sizes[index]; ok {
+				continue
+			}
+			page := C.FPDF_LoadPage(doc, C.int(index))
+			if page == nil {
+				err = errors.Join(err, fmt.Errorf("pdfium: FPDF_LoadPage(%d) returned nil", index))
+				continue
+			}
+			width, height := float64(C.FPDF_GetPageWidth(page)), float64(C.FPDF_GetPageHeight(page))
+			C.FPDF_ClosePage(page)
+			if width <= 0 || height <= 0 {
+				err = errors.Join(err, fmt.Errorf("pdfium: page %d has invalid dimensions %.1fx%.1f", index, width, height))
+				continue
+			}
+			sizes[index] = [2]float64{width, height}
+		}
+	})
+	return
 }
 
 // RenderPage renders a single page of a PDF to an *image.RGBA at the given DPI.
 // pdfData is the raw PDF bytes, pageIdx is 0-based.
-func RenderPage(pdfData []byte, pageIdx int, dpi float64) (*image.RGBA, error) {
-	Init()
-	pdfiumMu.Lock()
-	defer pdfiumMu.Unlock()
-	_, page, pw, ph, closeAll, err := openPage(pdfData, pageIdx)
-	if err != nil {
-		return nil, err
-	}
-	defer closeAll()
-
-	scale := dpi / 72.0
-	pxW := int(math.Round(pw * scale))
-	pxH := int(math.Round(ph * scale))
-
-	bitmap := C.FPDFBitmap_Create(C.int(pxW), C.int(pxH), 1) // 1 = RGBA
-	if bitmap == nil {
-		return nil, fmt.Errorf("pdfium: FPDFBitmap_Create(%d,%d) returned nil", pxW, pxH)
-	}
-	defer C.FPDFBitmap_Destroy(bitmap)
-
-	// Fill with opaque white before rendering, so transparent areas
-	// (e.g. outside crop box) are white rather than undefined.
-	stride := int(C.FPDFBitmap_GetStride(bitmap))
-	buf := C.FPDFBitmap_GetBuffer(bitmap)
-	pixels := (*[1 << 30]byte)(unsafe.Pointer(buf))[: pxH*stride : pxH*stride]
-	for i := range pixels {
-		pixels[i] = 255
-	}
-
-	// FPDF_ANNOT (0x01) — render annotations.
-	// LCD text AA (0x02) is left off; default text smoothing is sufficient.
-	C.FPDF_RenderPageBitmap(bitmap, page, 0, 0, C.int(pxW), C.int(pxH), 0, 0x01)
-
-	// pdfium outputs BGRA; convert to RGBA.
-	img := image.NewRGBA(image.Rect(0, 0, pxW, pxH))
-	for y := 0; y < pxH; y++ {
-		for x := 0; x < pxW; x++ {
-			off := y*stride + x*4
-			img.SetRGBA(x, y, color.RGBA{
-				R: pixels[off+2], // B
-				G: pixels[off+1], // G
-				B: pixels[off],   // R
-				A: 255,
-			})
+func RenderPage(pdfData []byte, pageIdx int, dpi float64) (out *image.RGBA, err error) {
+	pdfsync.With(func() {
+		Init()
+		_, page, pw, ph, closeAll, e := openPage(pdfData, pageIdx)
+		if e != nil {
+			err = e
+			return
 		}
-	}
-	return img, nil
+		defer closeAll()
+
+		scale := dpi / 72.0
+		pxW := int(math.Round(pw * scale))
+		pxH := int(math.Round(ph * scale))
+
+		// Reject absurd pages before pdfium allocates the bitmap. RenderPage
+		// holds two buffers at peak: pdfium's pxH*stride bitmap and the
+		// image.NewRGBA copy (4 bytes/pixel each), so budget 8 bytes/pixel.
+		const maxRenderBytes = 1 << 30
+		if int64(pxW)*int64(pxH)*8 > maxRenderBytes {
+			err = fmt.Errorf("pdfium: page %d render buffers %dx%d exceed %d bytes", pageIdx, pxW, pxH, maxRenderBytes)
+			return
+		}
+
+		bitmap := C.FPDFBitmap_Create(C.int(pxW), C.int(pxH), 1) // 1 = RGBA
+		if bitmap == nil {
+			err = fmt.Errorf("pdfium: FPDFBitmap_Create(%d,%d) returned nil", pxW, pxH)
+			return
+		}
+		defer C.FPDFBitmap_Destroy(bitmap)
+
+		// Fill with opaque white before rendering, so transparent areas
+		// (e.g. outside crop box) are white rather than undefined.
+		stride := int(C.FPDFBitmap_GetStride(bitmap))
+		buf := C.FPDFBitmap_GetBuffer(bitmap)
+		if stride <= 0 || buf == nil {
+			err = fmt.Errorf("pdfium: bitmap %dx%d has invalid buffer (stride %d)", pxW, pxH, stride)
+			return
+		}
+		// pdfium owns a pxH*stride byte buffer. Describe it directly instead of
+		// slicing a fixed [1<<30]byte array, which panicked on large pages.
+		pixels := unsafe.Slice((*byte)(buf), pxH*stride)
+		for i := range pixels {
+			pixels[i] = 255
+		}
+
+		// FPDF_ANNOT (0x01) — render annotations.
+		// FPDF_LCD_TEXT (0x02) — upgrade text from pdfium's default grayscale
+		// anti-aliasing to LCD sub-pixel AA, matching Python pdfplumber's
+		// antialiased text more closely. (pdfium anti-aliases by default; 0x02
+		// only refines text AA. It does NOT affect vector/figure rendering, which
+		// is why dense figure pages keep their ~0.7px raster residual.)
+		C.FPDF_RenderPageBitmap(bitmap, page, 0, 0, C.int(pxW), C.int(pxH), 0, 0x01|0x02)
+
+		// pdfium outputs BGRA; convert to RGBA.
+		img := image.NewRGBA(image.Rect(0, 0, pxW, pxH))
+		for y := 0; y < pxH; y++ {
+			for x := 0; x < pxW; x++ {
+				off := y*stride + x*4
+				img.SetRGBA(x, y, color.RGBA{
+					R: pixels[off+2], // B
+					G: pixels[off+1], // G
+					B: pixels[off],   // R
+					A: 255,
+				})
+			}
+		}
+		out = img
+	})
+	return
 }
 
 // openPage opens a document and page, returning post-rotation dimensions
@@ -185,62 +240,65 @@ func openPage(pdfData []byte, pageIdx int) (
 // as required by pdfium's FPDFBookmark_GetTitle.
 //
 // Traversal is iterative with an explicit stack to avoid stack overflow on deep
-// outline trees. pdfium is not thread-safe; callers must hold pdfiumMu.
-func ExtractOutlines(pdfData []byte) []Outline {
+// outline trees. pdfium is not thread-safe; all FPDF_* calls are serialized by
+// the shared pdfsync.Mu.
+func ExtractOutlines(pdfData []byte) []doctype.Outline {
 	if len(pdfData) == 0 {
 		return nil
 	}
-	Init()
-	pdfiumMu.Lock()
-	defer pdfiumMu.Unlock()
+	var out []doctype.Outline
+	pdfsync.With(func() {
+		Init()
 
-	cData := C.CBytes(pdfData)
-	defer C.free(cData)
+		cData := C.CBytes(pdfData)
+		defer C.free(cData)
 
-	doc := C.FPDF_LoadMemDocument(unsafe.Pointer(cData), C.int(len(pdfData)), nil)
-	if doc == nil {
-		return nil
-	}
-	defer C.FPDF_CloseDocument(doc)
+		doc := C.FPDF_LoadMemDocument(unsafe.Pointer(cData), C.int(len(pdfData)), nil)
+		if doc == nil {
+			return
+		}
+		defer C.FPDF_CloseDocument(doc)
 
-	type frame struct {
-		bm    C.FPDF_BOOKMARK
-		level int
-	}
-
-	var result []Outline
-	stack := []frame{{bm: C.FPDFBookmark_GetFirstChild(doc, nil), level: 0}}
-
-	for len(stack) > 0 {
-		top := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		if top.bm == nil {
-			continue
+		type frame struct {
+			bm    C.FPDF_BOOKMARK
+			level int
 		}
 
-		// Title (UTF-16LE).
-		title := bookmarkTitle(top.bm)
+		var result []doctype.Outline
+		stack := []frame{{bm: C.FPDFBookmark_GetFirstChild(doc, nil), level: 0}}
 
-		// Page number.
-		pageNum := 1 // default to page 1 if dest is unavailable
-		if dest := C.FPDFBookmark_GetDest(doc, top.bm); dest != nil {
-			pn := C.FPDFDest_GetDestPageIndex(doc, dest)
-			if pn >= 0 {
-				pageNum = int(pn) + 1 // pdfium returns 0-based
+		for len(stack) > 0 {
+			top := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if top.bm == nil {
+				continue
+			}
+
+			// Title (UTF-16LE).
+			title := bookmarkTitle(top.bm)
+
+			// Page number.
+			pageNum := 1 // default to page 1 if dest is unavailable
+			if dest := C.FPDFBookmark_GetDest(doc, top.bm); dest != nil {
+				pn := C.FPDFDest_GetDestPageIndex(doc, dest)
+				if pn >= 0 {
+					pageNum = int(pn) + 1 // pdfium returns 0-based
+				}
+			}
+
+			result = append(result, doctype.Outline{Title: title, Level: top.level, PageNumber: pageNum})
+
+			// Push siblings after children so children are processed first (pre-order).
+			if sibling := C.FPDFBookmark_GetNextSibling(doc, top.bm); sibling != nil {
+				stack = append(stack, frame{bm: sibling, level: top.level})
+			}
+			if child := C.FPDFBookmark_GetFirstChild(doc, top.bm); child != nil {
+				stack = append(stack, frame{bm: child, level: top.level + 1})
 			}
 		}
-
-		result = append(result, Outline{Title: title, Level: top.level, PageNumber: pageNum})
-
-		// Push siblings after children so children are processed first (pre-order).
-		if sibling := C.FPDFBookmark_GetNextSibling(doc, top.bm); sibling != nil {
-			stack = append(stack, frame{bm: sibling, level: top.level})
-		}
-		if child := C.FPDFBookmark_GetFirstChild(doc, top.bm); child != nil {
-			stack = append(stack, frame{bm: child, level: top.level + 1})
-		}
-	}
-	return result
+		out = result
+	})
+	return out
 }
 
 // bookmarkTitle reads a bookmark's title (UTF-16LE) and converts to Go string.

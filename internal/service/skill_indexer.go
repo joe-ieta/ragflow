@@ -19,13 +19,16 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
+
 	"ragflow/internal/common"
 	"ragflow/internal/dao"
 	"ragflow/internal/engine"
 	"ragflow/internal/entity"
 	"ragflow/internal/entity/models"
+	"ragflow/internal/permission"
 	"ragflow/internal/storage"
 	"ragflow/internal/tokenizer"
 	"strings"
@@ -49,24 +52,21 @@ type FileSystemClient interface {
 	GetSkillContent(ctx context.Context, tenantID, skillName string) (*SkillVersionInfo, error)
 }
 
-// defaultMaxLength is a safe default for embedding model max input length
-const defaultMaxLength = 8191
-
 // SkillIndexerService handles skill indexing operations
 type SkillIndexerService struct {
-	configDAO     *dao.SkillSearchConfigDAO
-	fileDAO       *dao.FileDAO
-	spaceDAO      *dao.SkillSpaceDAO
-	modelProvider *ModelProviderService
+	configDAO    *dao.SkillSearchConfigDAO
+	fileDAO      *dao.FileDAO
+	spaceDAO     *dao.SkillSpaceDAO
+	modelFactory *ModelFactory
 }
 
 // NewSkillIndexerService creates a new SkillIndexerService instance
 func NewSkillIndexerService() *SkillIndexerService {
 	return &SkillIndexerService{
-		configDAO:     dao.NewSkillSearchConfigDAO(),
-		fileDAO:       dao.NewFileDAO(),
-		spaceDAO:      dao.NewSkillSpaceDAO(),
-		modelProvider: NewModelProviderService(),
+		configDAO:    dao.NewSkillSearchConfigDAO(),
+		fileDAO:      dao.NewFileDAO(),
+		spaceDAO:     dao.NewSkillSpaceDAO(),
+		modelFactory: NewModelFactory(),
 	}
 }
 
@@ -79,10 +79,18 @@ func isElasticsearch(docEngine engine.DocEngine) bool {
 // Uses skill_id as doc_id for direct mapping, with version control for incremental updates
 // For ES: xxx fields store original content, xxx_tks fields store RAG-tokenized content (space-separated)
 // For Infinity: only xxx fields with built-in rag-analyzer
-func (s *SkillIndexerService) IndexSkill(ctx context.Context, tenantID, spaceID string, skill SkillInfo, docEngine engine.DocEngine, embdID string) error {
+func (s *SkillIndexerService) IndexSkill(ctx context.Context, spaceID string, skill SkillInfo, docEngine engine.DocEngine, embdID string) error {
+	tenantID, err := resolveSkillSpaceTenantID(ctx, spaceID, permission.OperationUpdate)
+	if err != nil {
+		return err
+	}
+	return s.indexSkill(ctx, tenantID, spaceID, skill, docEngine, embdID)
+}
+
+func (s *SkillIndexerService) indexSkill(ctx context.Context, tenantID, spaceID string, skill SkillInfo, docEngine engine.DocEngine, embdID string) error {
 	spaceID = normalizeSpaceID(spaceID)
 
-	config, err := s.configDAO.GetOrCreate(tenantID, spaceID, embdID)
+	config, err := s.configDAO.GetOrCreate(ctx, dao.DB, tenantID, spaceID, embdID)
 	if err != nil {
 		return fmt.Errorf("failed to get config: %w", err)
 	}
@@ -167,7 +175,7 @@ func (s *SkillIndexerService) IndexSkill(ctx context.Context, tenantID, spaceID 
 		}
 	}
 
-	indexName := getSkillIndexName(tenantID, spaceID)
+	indexName := SkillIndexName(tenantID, spaceID)
 
 	// For Infinity: ensure table exists with correct dimension BEFORE inserting
 	if docEngine.GetType() == "infinity" {
@@ -183,7 +191,7 @@ func (s *SkillIndexerService) IndexSkill(ctx context.Context, tenantID, spaceID 
 	// Delete old versions (both new format and old format with version suffix)
 	// This ensures only the latest version is indexed
 	common.Debug(fmt.Sprintf("Deleting old versions of skill if exists: indexName=%s, skillName=%s", indexName, skill.Name))
-	if err := s.DeleteSkillByName(ctx, tenantID, spaceID, skill.Name, docEngine); err != nil {
+	if err := s.deleteSkillByName(ctx, tenantID, spaceID, skill.Name, docEngine); err != nil {
 		common.Debug(fmt.Sprintf("No existing document to delete for skill %s (this is normal for new skills)", skill.Name))
 	}
 
@@ -202,13 +210,21 @@ func (s *SkillIndexerService) IndexSkill(ctx context.Context, tenantID, spaceID 
 
 // BatchIndexSkills indexes multiple skills in batch
 // Optimized to use batch embedding API for better performance
-func (s *SkillIndexerService) BatchIndexSkills(ctx context.Context, tenantID, spaceID string, skills []SkillInfo, docEngine engine.DocEngine, embdID string) error {
+func (s *SkillIndexerService) BatchIndexSkills(ctx context.Context, spaceID string, skills []SkillInfo, docEngine engine.DocEngine, embdID string) error {
+	tenantID, err := resolveSkillSpaceTenantID(ctx, spaceID, permission.OperationUpdate)
+	if err != nil {
+		return err
+	}
+	return s.batchIndexSkills(ctx, tenantID, spaceID, skills, docEngine, embdID)
+}
+
+func (s *SkillIndexerService) batchIndexSkills(ctx context.Context, tenantID, spaceID string, skills []SkillInfo, docEngine engine.DocEngine, embdID string) error {
 	spaceID = normalizeSpaceID(spaceID)
 	if len(skills) == 0 {
 		return nil
 	}
 
-	config, err := s.configDAO.GetOrCreate(tenantID, spaceID, embdID)
+	config, err := s.configDAO.GetOrCreate(ctx, dao.DB, tenantID, spaceID, embdID)
 	if err != nil {
 		return fmt.Errorf("failed to get config: %w", err)
 	}
@@ -248,7 +264,7 @@ func (s *SkillIndexerService) BatchIndexSkills(ctx context.Context, tenantID, sp
 	}
 
 	// Ensure index exists with correct dimension
-	indexName := getSkillIndexName(tenantID, spaceID)
+	indexName := SkillIndexName(tenantID, spaceID)
 	if docEngine.GetType() == "infinity" {
 		// For Infinity: must ensure table exists with correct dimension BEFORE inserting
 		common.Info(fmt.Sprintf("Checking if index exists: %s", indexName))
@@ -270,7 +286,7 @@ func (s *SkillIndexerService) BatchIndexSkills(ctx context.Context, tenantID, sp
 		}
 	} else {
 		// For ES: just ensure index exists
-		if err := s.EnsureIndex(ctx, tenantID, spaceID, docEngine, embdID); err != nil {
+		if err := s.initializeIndex(ctx, tenantID, spaceID, docEngine, embdID); err != nil {
 			return fmt.Errorf("failed to ensure index exists: %w", err)
 		}
 	}
@@ -280,11 +296,11 @@ func (s *SkillIndexerService) BatchIndexSkills(ctx context.Context, tenantID, sp
 	timestamp := now.UnixMilli()
 	isES := isElasticsearch(docEngine)
 
-	var indexErrors []string
+	var indexErrors []error
 	for i, skill := range skills {
 		// Delete old versions (both new format and old format with version suffix)
 		// This ensures only the latest version is indexed
-		if err := s.DeleteSkillByName(ctx, tenantID, spaceID, skill.Name, docEngine); err != nil {
+		if err := s.deleteSkillByName(ctx, tenantID, spaceID, skill.Name, docEngine); err != nil {
 			common.Debug(fmt.Sprintf("No existing document to delete for skill %s (this is normal for new skills)", skill.Name))
 		}
 
@@ -345,13 +361,13 @@ func (s *SkillIndexerService) BatchIndexSkills(ctx context.Context, tenantID, sp
 		common.Info("Batch: Calling IndexDocument", zap.String("indexName", indexName), zap.String("docID", docID), zap.Int("index", i))
 		if err := docEngine.IndexDocument(ctx, indexName, docID, doc); err != nil {
 			common.Error(fmt.Sprintf("Failed to index skill %s", skill.ID), err)
-			indexErrors = append(indexErrors, fmt.Sprintf("%s: %v", skill.ID, err))
+			indexErrors = append(indexErrors, fmt.Errorf("%s: %w", skill.ID, err))
 			continue
 		}
 	}
 
 	if len(indexErrors) > 0 {
-		return fmt.Errorf("failed to index %d skill(s): %s", len(indexErrors), strings.Join(indexErrors, "; "))
+		return fmt.Errorf("failed to index %d skill(s): %w", len(indexErrors), errors.Join(indexErrors...))
 	}
 
 	return nil
@@ -359,9 +375,13 @@ func (s *SkillIndexerService) BatchIndexSkills(ctx context.Context, tenantID, sp
 
 // DeleteSkillIndex deletes a skill's index by skill ID
 // Returns nil if the document doesn't exist (idempotent delete)
-func (s *SkillIndexerService) DeleteSkillIndex(ctx context.Context, tenantID, spaceID, skillID string, docEngine engine.DocEngine) error {
+func (s *SkillIndexerService) DeleteSkillIndex(ctx context.Context, spaceID, skillID string, docEngine engine.DocEngine) error {
+	tenantID, err := resolveSkillSpaceTenantID(ctx, spaceID, permission.OperationUpdate)
+	if err != nil {
+		return err
+	}
 	spaceID = normalizeSpaceID(spaceID)
-	indexName := getSkillIndexName(tenantID, spaceID)
+	indexName := SkillIndexName(tenantID, spaceID)
 	// ES document ID cannot contain '/' - replace with '_'
 	docID := strings.ReplaceAll(skillID, "/", "_")
 	if err := docEngine.DeleteDocument(ctx, indexName, docID); err != nil {
@@ -376,11 +396,9 @@ func (s *SkillIndexerService) DeleteSkillIndex(ctx context.Context, tenantID, sp
 	return nil
 }
 
-// DeleteSkillByName deletes a skill's index by skill name
-// Deletes all versions: both new format (skillname) and old format (skillname_x.x.x)
-func (s *SkillIndexerService) DeleteSkillByName(ctx context.Context, tenantID, spaceID, skillName string, docEngine engine.DocEngine) error {
+func (s *SkillIndexerService) deleteSkillByName(ctx context.Context, tenantID, spaceID, skillName string, docEngine engine.DocEngine) error {
 	spaceID = normalizeSpaceID(spaceID)
-	indexName := getSkillIndexName(tenantID, spaceID)
+	indexName := SkillIndexName(tenantID, spaceID)
 
 	docID := strings.ReplaceAll(skillName, "/", "_")
 	if err := docEngine.DeleteDocument(ctx, indexName, docID); err != nil {
@@ -392,15 +410,19 @@ func (s *SkillIndexerService) DeleteSkillByName(ctx context.Context, tenantID, s
 
 // UpdateSkillVersion updates a skill's index when version changes
 // Deletes old version and indexes new version
-func (s *SkillIndexerService) UpdateSkillVersion(ctx context.Context, tenantID, spaceID string, skill SkillInfo, docEngine engine.DocEngine, embdID string) error {
+func (s *SkillIndexerService) UpdateSkillVersion(ctx context.Context, spaceID string, skill SkillInfo, docEngine engine.DocEngine, embdID string) error {
+	tenantID, err := resolveSkillSpaceTenantID(ctx, spaceID, permission.OperationUpdate)
+	if err != nil {
+		return err
+	}
 	// Delete old version first (upsert behavior)
-	if err := s.DeleteSkillByName(ctx, tenantID, spaceID, skill.Name, docEngine); err != nil {
+	if err := s.deleteSkillByName(ctx, tenantID, spaceID, skill.Name, docEngine); err != nil {
 		// Log but don't fail - the document might not exist
 		common.Debug(fmt.Sprintf("No existing index to delete for skill %s", skill.Name))
 	}
 
 	// Index new version
-	return s.IndexSkill(ctx, tenantID, spaceID, skill, docEngine, embdID)
+	return s.indexSkill(ctx, tenantID, spaceID, skill, docEngine, embdID)
 }
 
 // ReindexAll reindexes all skills for a tenant
@@ -411,17 +433,21 @@ func (s *SkillIndexerService) UpdateSkillVersion(ctx context.Context, tenantID, 
 //  2. Traverse all skill folders under the space
 //  3. For each skill, get the latest version
 //  4. Reindex all skills
-func (s *SkillIndexerService) ReindexAll(ctx context.Context, tenantID, spaceID string, docEngine engine.DocEngine, embdID string) (map[string]interface{}, error) {
+func (s *SkillIndexerService) ReindexAll(ctx context.Context, spaceID string, docEngine engine.DocEngine, embdID string) (map[string]interface{}, error) {
+	tenantID, err := resolveSkillSpaceTenantID(ctx, spaceID, permission.OperationUpdate)
+	if err != nil {
+		return nil, err
+	}
 	spaceID = normalizeSpaceID(spaceID)
 	// Get current config and increment semantic version
-	config, err := s.configDAO.GetOrCreate(tenantID, spaceID, embdID)
+	config, err := s.configDAO.GetOrCreate(ctx, dao.DB, tenantID, spaceID, embdID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get config: %w", err)
 	}
 
 	// Increment semantic version (e.g., "1.0.0" -> "1.0.1" or "1.0.9" -> "1.1.0")
 	newVersion := incrementSemanticVersion(config.IndexVersion)
-	if err := s.configDAO.UpdateByTenantID(tenantID, spaceID, map[string]interface{}{
+	if err = s.configDAO.UpdateByTenantID(ctx, dao.DB, tenantID, spaceID, map[string]interface{}{
 		"index_version": newVersion,
 	}); err != nil {
 		return nil, fmt.Errorf("failed to update version: %w", err)
@@ -435,7 +461,7 @@ func (s *SkillIndexerService) ReindexAll(ctx context.Context, tenantID, spaceID 
 	common.Info(fmt.Sprintf("ReindexAll: new embedding dimension is %d", newDimension))
 
 	// Delete existing index and recreate with new dimension (for both ES and Infinity)
-	indexName := getSkillIndexName(tenantID, spaceID)
+	indexName := SkillIndexName(tenantID, spaceID)
 	exists, _ := docEngine.ChunkStoreExists(ctx, indexName, "skill")
 	if exists {
 		common.Info(fmt.Sprintf("ReindexAll: deleting existing index %s", indexName))
@@ -451,7 +477,7 @@ func (s *SkillIndexerService) ReindexAll(ctx context.Context, tenantID, spaceID 
 	}
 
 	// Get space info to find folder ID
-	space, err := s.spaceDAO.GetByID(spaceID)
+	space, err := s.spaceDAO.GetByID(ctx, dao.DB, spaceID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get space: %w", err)
 	}
@@ -461,7 +487,7 @@ func (s *SkillIndexerService) ReindexAll(ctx context.Context, tenantID, spaceID 
 
 	// Find the actual space folder ID by space name (consistent with frontend behavior)
 	// Frontend uses space name to find folder, not space.FolderID which may be outdated
-	spaceFolderID, err := s.getSpaceFolderIDByName(tenantID, space.Name)
+	spaceFolderID, err := s.getSpaceFolderIDByName(ctx, tenantID, space.Name)
 	if err != nil {
 		return nil, fmt.Errorf("failed to find space folder: %w", err)
 	}
@@ -478,7 +504,7 @@ func (s *SkillIndexerService) ReindexAll(ctx context.Context, tenantID, spaceID 
 	// Index all skills with new version using batch indexing for better performance
 	if len(skills) > 0 {
 		common.Info(fmt.Sprintf("ReindexAll: batch indexing %d skills", len(skills)))
-		if err := s.BatchIndexSkills(ctx, tenantID, spaceID, skills, docEngine, embdID); err != nil {
+		if err := s.batchIndexSkills(ctx, tenantID, spaceID, skills, docEngine, embdID); err != nil {
 			common.Error("ReindexAll: batch indexing failed", err)
 			return nil, fmt.Errorf("failed to batch index skills: %w", err)
 		}
@@ -504,7 +530,7 @@ func (s *SkillIndexerService) getSkillsFromFileSystem(ctx context.Context, tenan
 	var skills []SkillInfo
 
 	// Get all skill folders under the space
-	skillFolders, err := s.fileDAO.ListByParentID(spaceFolderID)
+	skillFolders, err := s.fileDAO.ListByParentID(ctx, dao.DB, spaceFolderID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list skill folders: %w", err)
 	}
@@ -517,7 +543,7 @@ func (s *SkillIndexerService) getSkillsFromFileSystem(ctx context.Context, tenan
 		}
 
 		// Get all versions of this skill
-		versions, err := s.fileDAO.ListByParentID(skillFolder.ID)
+		versions, err := s.fileDAO.ListByParentID(ctx, dao.DB, skillFolder.ID)
 		if err != nil {
 			common.Warn(fmt.Sprintf("failed to list versions for skill %s: %v", skillFolder.Name, err))
 			continue
@@ -590,7 +616,7 @@ func (s *SkillIndexerService) findLatestVersion(versions []*entity.File) *entity
 // getSkillContentFromFolder reads skill content from the version folder
 func (s *SkillIndexerService) getSkillContentFromFolder(ctx context.Context, tenantID string, skillFolder, versionFolder *entity.File, spaceID string) (*SkillInfo, error) {
 	// Get all files in the version folder
-	files, err := s.fileDAO.ListByParentID(versionFolder.ID)
+	files, err := s.fileDAO.ListByParentID(ctx, dao.DB, versionFolder.ID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list files in version folder: %w", err)
 	}
@@ -672,15 +698,15 @@ func isTextFileForSkill(fileName string) bool {
 
 // getSpaceFolderIDByName finds the space folder ID by space name (consistent with frontend behavior)
 // Frontend finds space folder by listing folders under skills folder and matching by name
-func (s *SkillIndexerService) getSpaceFolderIDByName(tenantID, spaceName string) (string, error) {
+func (s *SkillIndexerService) getSpaceFolderIDByName(ctx context.Context, tenantID, spaceName string) (string, error) {
 	// Get root folder
-	rootFolder, err := s.fileDAO.GetRootFolder(tenantID)
+	rootFolder, err := s.fileDAO.GetRootFolder(ctx, dao.DB, tenantID)
 	if err != nil {
 		return "", fmt.Errorf("failed to get root folder: %w", err)
 	}
 
 	// Find skills folder under root
-	files, _, err := s.fileDAO.GetByPfID(tenantID, rootFolder.ID, 0, 0, "name", false, "")
+	files, _, err := s.fileDAO.GetByPfID(ctx, dao.DB, tenantID, rootFolder.ID, 0, 0, []dao.OrderTerm{{Column: "name"}}, "", false)
 	if err != nil {
 		return "", fmt.Errorf("failed to list root folder contents: %w", err)
 	}
@@ -698,7 +724,7 @@ func (s *SkillIndexerService) getSpaceFolderIDByName(tenantID, spaceName string)
 	}
 
 	// Find space folder by name under skills folder
-	spaceFolders, _, err := s.fileDAO.GetByPfID(tenantID, skillsFolderID, 0, 0, "name", false, "")
+	spaceFolders, _, err := s.fileDAO.GetByPfID(ctx, dao.DB, tenantID, skillsFolderID, 0, 0, []dao.OrderTerm{{Column: "name"}}, "", false)
 	if err != nil {
 		return "", fmt.Errorf("failed to list skills folder contents: %w", err)
 	}
@@ -786,7 +812,7 @@ func (s *SkillIndexerService) getFileContent(ctx context.Context, tenantID strin
 		// Fallback to tenantID if ParentID is empty (should not happen)
 		bucket = tenantID
 	}
-	content, err := storageImpl.Get(bucket, *file.Location)
+	content, err := storageImpl.Get(ctx, bucket, *file.Location)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get file from storage (bucket=%s, location=%s): %w", bucket, *file.Location, err)
 	}
@@ -840,9 +866,17 @@ func (s *SkillIndexerService) cleanupOldVersions(ctx context.Context, tenantID, 
 }
 
 // InitializeIndex initializes the skill search index for a tenant
-func (s *SkillIndexerService) InitializeIndex(ctx context.Context, tenantID, spaceID string, docEngine engine.DocEngine, embdID string) error {
+func (s *SkillIndexerService) InitializeIndex(ctx context.Context, spaceID string, docEngine engine.DocEngine, embdID string) error {
+	tenantID, err := resolveSkillSpaceTenantID(ctx, spaceID, permission.OperationUpdate)
+	if err != nil {
+		return err
+	}
+	return s.initializeIndex(ctx, tenantID, spaceID, docEngine, embdID)
+}
+
+func (s *SkillIndexerService) initializeIndex(ctx context.Context, tenantID, spaceID string, docEngine engine.DocEngine, embdID string) error {
 	// Check if index exists
-	indexName := getSkillIndexName(tenantID, spaceID)
+	indexName := SkillIndexName(tenantID, spaceID)
 
 	common.Info("Checking skill index existence", zap.String("indexName", indexName), zap.String("tenantID", tenantID), zap.String("spaceID", spaceID))
 
@@ -873,7 +907,7 @@ func (s *SkillIndexerService) createIndex(ctx context.Context, tenantID, spaceID
 
 // createIndexWithDimension creates the skill index with a specific vector dimension
 func (s *SkillIndexerService) createIndexWithDimension(ctx context.Context, tenantID, spaceID string, docEngine engine.DocEngine, embdID string, dimension int) error {
-	indexName := getSkillIndexName(tenantID, spaceID)
+	indexName := SkillIndexName(tenantID, spaceID)
 
 	common.Info(fmt.Sprintf("Creating skill index with dimension %d", dimension),
 		zap.String("indexName", indexName),
@@ -898,7 +932,7 @@ func (s *SkillIndexerService) createIndexWithDimension(ctx context.Context, tena
 
 	// Use the doc engine's CreateChunkStore method with skill-specific mapping
 	// The mapping file is loaded from conf/skill_es_mapping.json or conf/skill_infinity_mapping.json
-	err := docEngine.CreateChunkStore(ctx, indexName, "skill", dimension, "")
+	err := docEngine.CreateChunkStore(ctx, indexName, "skill", dimension, "", "")
 	if err != nil {
 		common.Error("Failed to create skill index", err)
 		return err
@@ -908,13 +942,13 @@ func (s *SkillIndexerService) createIndexWithDimension(ctx context.Context, tena
 }
 
 // EnsureIndex ensures the skill index exists for a tenant
-func (s *SkillIndexerService) EnsureIndex(ctx context.Context, tenantID, spaceID string, docEngine engine.DocEngine, embdID string) error {
-	return s.InitializeIndex(ctx, tenantID, spaceID, docEngine, embdID)
+func (s *SkillIndexerService) EnsureIndex(ctx context.Context, spaceID string, docEngine engine.DocEngine, embdID string) error {
+	return s.InitializeIndex(ctx, spaceID, docEngine, embdID)
 }
 
 // generateEmbedding generates embedding for text using the specified model
 func (s *SkillIndexerService) generateEmbedding(ctx context.Context, text, embdID, tenantID string) ([]float64, error) {
-	if s.modelProvider == nil {
+	if s.modelFactory == nil {
 		return nil, fmt.Errorf("model provider not set")
 	}
 
@@ -922,20 +956,13 @@ func (s *SkillIndexerService) generateEmbedding(ctx context.Context, text, embdI
 		return nil, fmt.Errorf("embedding model ID not configured")
 	}
 
-	embeddingModel, err := s.modelProvider.GetEmbeddingModel(tenantID, embdID)
+	embeddingModel, err := s.modelFactory.NewEmbeddingModel(permission.WithTenantID(ctx, tenantID), embdID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get embedding model: %w", err)
 	}
 
-	// Truncate text to prevent exceeding model's max input length
-	maxLen := embeddingModel.MaxTokens
-	if maxLen <= 0 {
-		maxLen = defaultMaxLength
-	}
-	truncatedText := truncate(text, maxLen-10)
-
 	var response []models.EmbeddingData
-	response, err = embeddingModel.ModelDriver.Embed(embeddingModel.ModelName, []string{truncatedText}, embeddingModel.APIConfig, nil)
+	response, err = embeddingModel.Embed(ctx, models.EmbedRequest{Texts: []string{text}}, nil, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to encode text: %w", err)
 	}
@@ -951,7 +978,7 @@ func (s *SkillIndexerService) generateEmbedding(ctx context.Context, text, embdI
 func (s *SkillIndexerService) generateEmbeddings(ctx context.Context, texts []string, embdID, tenantID string) ([]models.EmbeddingData, error) {
 	common.Info(fmt.Sprintf("generateEmbeddings called: texts=%d, embdID=%s, tenantID=%s", len(texts), embdID, tenantID))
 
-	if s.modelProvider == nil {
+	if s.modelFactory == nil {
 		return nil, fmt.Errorf("model provider not set")
 	}
 
@@ -960,26 +987,16 @@ func (s *SkillIndexerService) generateEmbeddings(ctx context.Context, texts []st
 	}
 
 	common.Info(fmt.Sprintf("Getting embedding model for %s", embdID))
-	embeddingModel, err := s.modelProvider.GetEmbeddingModel(tenantID, embdID)
+	embeddingModel, err := s.modelFactory.NewEmbeddingModel(permission.WithTenantID(ctx, tenantID), embdID)
 	if err != nil {
 		common.Error(fmt.Sprintf("Failed to get embedding model: %v", err), err)
 		return nil, fmt.Errorf("failed to get embedding model: %w", err)
 	}
 
-	// Truncate texts to prevent exceeding model's max input length
-	maxLen := embeddingModel.MaxTokens
-	if maxLen <= 0 {
-		maxLen = defaultMaxLength
-	}
-	truncatedTexts := make([]string, len(texts))
-	for i, text := range texts {
-		truncatedTexts[i] = truncate(text, maxLen-10)
-	}
-
-	common.Info(fmt.Sprintf("Encoding %d texts", len(truncatedTexts)))
+	common.Info(fmt.Sprintf("Encoding %d texts", len(texts)))
 	// Use batch encode API (consistent with Python's encode(texts: list))
 	var response []models.EmbeddingData
-	response, err = embeddingModel.ModelDriver.Embed(embeddingModel.ModelName, truncatedTexts, embeddingModel.APIConfig, nil)
+	response, err = embeddingModel.Embed(ctx, models.EmbedRequest{Texts: texts}, nil, nil)
 	if err != nil {
 		common.Error(fmt.Sprintf("Failed to encode texts: %v", err), err)
 		return nil, fmt.Errorf("failed to encode texts: %w", err)
@@ -993,24 +1010,11 @@ func (s *SkillIndexerService) generateEmbeddings(ctx context.Context, texts []st
 	return response, nil
 }
 
-// truncate truncates text to maxLen characters
-// Similar to Python's truncate function in rag/llm/embedding_model.py
-func truncate(text string, maxLen int) string {
-	if maxLen <= 0 {
-		return text
-	}
-	runes := []rune(text)
-	if len(runes) <= maxLen {
-		return text
-	}
-	return string(runes[:maxLen])
-}
-
 // getEmbeddingDimension gets the embedding dimension by calling the embedding API with test text
 // This follows Python's approach: use actual embedding result to determine dimension
 // If embedding API fails, returns error (cannot create table without knowing dimension)
 func (s *SkillIndexerService) getEmbeddingDimension(ctx context.Context, tenantID, embdID string) (int, error) {
-	if s.modelProvider == nil {
+	if s.modelFactory == nil {
 		return 0, fmt.Errorf("model provider not set")
 	}
 
@@ -1018,7 +1022,7 @@ func (s *SkillIndexerService) getEmbeddingDimension(ctx context.Context, tenantI
 		return 0, fmt.Errorf("embedding model ID not configured")
 	}
 
-	embeddingModel, err := s.modelProvider.GetEmbeddingModel(tenantID, embdID)
+	embeddingModel, err := s.modelFactory.NewEmbeddingModel(permission.WithTenantID(ctx, tenantID), embdID)
 	if err != nil {
 		return 0, fmt.Errorf("failed to get embedding model: %w", err)
 	}
@@ -1026,7 +1030,7 @@ func (s *SkillIndexerService) getEmbeddingDimension(ctx context.Context, tenantI
 	// Use simple test text like Python does: embedding_model.encode(["ok"])
 	testText := "ok"
 	var response []models.EmbeddingData
-	response, err = embeddingModel.ModelDriver.Embed(embeddingModel.ModelName, []string{testText}, embeddingModel.APIConfig, nil)
+	response, err = embeddingModel.Embed(ctx, models.EmbedRequest{Texts: []string{testText}}, nil, nil)
 	if err != nil {
 		return 0, fmt.Errorf("failed to encode test text: %w", err)
 	}

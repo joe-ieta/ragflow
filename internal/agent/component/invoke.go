@@ -24,12 +24,13 @@
 // traceparent headers.
 //
 // SSRF guard (PR #15426): every outbound URL is validated against
-// the shared utility.AssertURLSafe before any network I/O. Both the
-// target URL and an optional proxy URL are checked — the proxy
+// the shared common.AssertURLSafe before any network I/O, unless
+// ALLOW_ANY_HOST permits private hosts. Both the target URL and
+// an optional proxy URL are checked — the proxy
 // vector matters because the Go transport hands the request to the
 // proxy host, which would otherwise re-resolve the original host
 // and re-open the rebinding window the SSRF guard just closed. To
-// defeat DNS rebinding the transport dials the validated public IP
+// defeat DNS rebinding the transport dials the validated IP
 // directly (utility.PinnedHTTPClient) and we disable redirect
 // following so a 30x to a private host cannot bypass the guard.
 package component
@@ -37,17 +38,21 @@ package component
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"ragflow/internal/agent/runtime"
+	"ragflow/internal/common"
 	"strings"
 	"time"
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 
 	"ragflow/internal/utility"
 )
@@ -61,29 +66,40 @@ const (
 	maxInvokeResponseBody  = 16 << 20 // 16 MiB; hard cap to avoid OOM
 )
 
-// InvokeComponent is the HTTP client node. Stateless across invocations.
+// invokeClockOrigin gives Invoke's _created_time the same monotonic-clock
+// semantics as Python's time.perf_counter(). Its absolute value is process
+// local; only elapsed durations are meaningful.
+var invokeClockOrigin = time.Now()
+
+// InvokeComponent is the HTTP client node. Its node configuration is immutable
+// across invocations.
 type InvokeComponent struct {
-	name string
+	name   string
+	params map[string]any
 }
 
 // NewInvokeComponent constructs an Invoke component.
-func NewInvokeComponent(_ map[string]any) (Component, error) {
-	return &InvokeComponent{name: componentNameInvoke}, nil
+func NewInvokeComponent(params map[string]any) (Component, error) {
+	if err := validateInvokeVariables(componentNameInvoke, params, false); err != nil {
+		return nil, runtime.NewUserFacingError(err.Error())
+	}
+	return &InvokeComponent{name: componentNameInvoke, params: cloneInvokeParams(params)}, nil
 }
 
 // Name returns the registered component name.
 func (i *InvokeComponent) Name() string { return i.name }
 
-// Invoke executes a single HTTP request and returns the status code,
-// body, and response headers. See Inputs() for the param contract.
+// Invoke executes a single HTTP request and returns its response text as
+// `result`, matching the Python Invoke component. See Inputs() for the
+// param
 //
 // SSRF flow (PR #15426):
-//  1. Validate the target URL via utility.AssertURLSafe (loopback /
-//     link-local / RFC1918 / metadata / unresolvable are rejected).
+//  1. Validate the target URL (private addresses are rejected unless
+//     ALLOW_ANY_HOST is enabled; scheme and DNS checks always apply).
 //  2. Validate the optional proxy URL the same way (the proxy
 //     re-resolves the target host; an unsafe proxy would defeat
 //     step 1).
-//  3. Use utility.PinnedHTTPClient to dial the validated public IP
+//  3. Use utility.PinnedHTTPClient to dial the validated IP
 //     for the target host — closing the TOCTOU window between
 //     validation and connect.
 //  4. Disable redirect following so a 30x to a private host cannot
@@ -92,7 +108,17 @@ func (i *InvokeComponent) Name() string { return i.name }
 // On any of those checks failing the function returns an `_ERROR`
 // output (no Go error) so the canvas can route around the failure
 // the same way the Python fix does, instead of crashing the node.
-func (i *InvokeComponent) Invoke(ctx context.Context, inputs map[string]any) (map[string]any, error) {
+func (i *InvokeComponent) Invoke(ctx context.Context, db *gorm.DB, inputs map[string]any) (output map[string]any, invokeErr error) {
+	startedAt := time.Now()
+	defer func() {
+		if output == nil {
+			return
+		}
+		output["_created_time"] = startedAt.Sub(invokeClockOrigin).Seconds()
+		output["_elapsed_time"] = time.Since(startedAt).Seconds()
+	}()
+
+	inputs = i.mergeInputs(inputs)
 	method, _ := inputs["method"].(string)
 	method = strings.ToUpper(strings.TrimSpace(method))
 	switch method {
@@ -115,8 +141,8 @@ func (i *InvokeComponent) Invoke(ctx context.Context, inputs map[string]any) (ma
 	}
 
 	// Step 1: SSRF guard for the target URL. The validated
-	// hostname + resolved public IP are reused for DNS pinning.
-	host, pinnedIP, err := utility.AssertURLSafe(rawURL)
+	// hostname + resolved IP are reused for DNS pinning.
+	host, pinnedIP, err := validateInvokeURL(rawURL)
 	if err != nil {
 		return invokeSSRFError("url", rawURL, err), nil
 	}
@@ -124,11 +150,12 @@ func (i *InvokeComponent) Invoke(ctx context.Context, inputs map[string]any) (ma
 	// Step 2: SSRF guard for the proxy URL (if configured).
 	// Mirrors the Python assert_url_is_safe(proxy_url) check.
 	var (
-		proxyHost string
-		proxyIP   string
+		proxyURL *url.URL
+		proxyIP  string
 	)
 	proxyStr, _ := inputs["proxy"].(string)
 	if proxyStr != "" {
+		proxyStr = strings.TrimSpace(proxyStr)
 		// Fail-closed target check (PR #15426 round-2 review).
 		//
 		// When a proxy is configured, Go dials the proxy host and then
@@ -155,11 +182,15 @@ func (i *InvokeComponent) Invoke(ctx context.Context, inputs map[string]any) (ma
 			return invokeSSRFError("url", rawURL,
 				fmt.Errorf("Invoke: proxy mode requires a literal-IP target URL (hostnames are unsafe because the proxy re-resolves them)")), nil
 		}
-		ph, pip, perr := utility.AssertURLSafe(proxyStr)
-		if perr != nil {
-			return invokeSSRFError("proxy", proxyStr, perr), nil
+		proxyURL, err = url.Parse(proxyStr)
+		if err != nil {
+			// Parse errors include the raw URL, which may contain credentials.
+			return invokeSSRFError("proxy", proxyStr, errors.New("invalid proxy URL")), nil
 		}
-		proxyHost, proxyIP = ph, pip
+		_, proxyIP, err = validateInvokeURL(proxyStr)
+		if err != nil {
+			return invokeSSRFError("proxy", proxyStr, err), nil
+		}
 	}
 
 	timeout := defaultInvokeTimeout
@@ -172,6 +203,64 @@ func (i *InvokeComponent) Invoke(ctx context.Context, inputs map[string]any) (ma
 	contentType, _ := inputs["content_type"].(string)
 	if contentType == "" && (method == http.MethodPost || method == http.MethodPut) {
 		contentType = defaultInvokeContentCT
+	}
+
+	// Form variables supply request fields unless an explicit body is configured.
+	if _, explicit := inputs["body"]; !explicit {
+		fields := map[string]any{}
+		variables, _ := inputs["variables"].([]any)
+		for _, raw := range variables {
+			variable, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			key, _ := variable["key"].(string)
+			value := variable["value"]
+			if ref, _ := variable["ref"].(string); ref != "" {
+				var found bool
+				value, found = inputs[ref]
+				if !found {
+					state, err := runtime.GetStateFromContext(ctx)
+					if err != nil || state == nil {
+						return nil, fmt.Errorf("Invoke: cannot resolve variable %q", key)
+					}
+					value, err = state.GetVar(ref)
+					if err != nil {
+						return nil, fmt.Errorf("Invoke: variable %q: %w", key, err)
+					}
+				}
+			}
+			if variable["type"] == "object" {
+				if text, ok := value.(string); ok {
+					var object map[string]any
+					if err := json.Unmarshal([]byte(text), &object); err != nil || object == nil {
+						return nil, fmt.Errorf("Invoke: parameter %q must be a valid JSON object", key)
+					}
+					value = object
+				}
+				if object, ok := value.(map[string]any); !ok || object == nil {
+					return nil, fmt.Errorf("Invoke: parameter %q must be a valid JSON object", key)
+				}
+			}
+			fields[key] = value
+		}
+		if len(fields) > 0 {
+			if method == http.MethodGet || method == http.MethodDelete {
+				u, _ := url.Parse(rawURL)
+				query := u.Query()
+				for key, value := range fields {
+					query.Set(key, fmt.Sprint(value))
+				}
+				u.RawQuery = query.Encode()
+				rawURL = u.String()
+			} else {
+				encoded, err := json.Marshal(fields)
+				if err != nil {
+					return nil, fmt.Errorf("Invoke: encode variables: %w", err)
+				}
+				inputs["body"] = string(encoded)
+			}
+		}
 	}
 
 	var body io.Reader
@@ -187,11 +276,13 @@ func (i *InvokeComponent) Invoke(ctx context.Context, inputs map[string]any) (ma
 		req.Header.Set("Content-Type", contentType)
 	}
 	req.Header.Set("User-Agent", defaultInvokeUserAgent)
-	if h, ok := inputs["headers"].(map[string]any); ok {
-		for k, v := range h {
-			if s, ok := v.(string); ok {
-				req.Header.Set(k, s)
-			}
+	headers, err := invokeHeaders(inputs["headers"])
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range headers {
+		if s, ok := v.(string); ok {
+			req.Header.Set(k, s)
 		}
 	}
 
@@ -207,8 +298,7 @@ func (i *InvokeComponent) Invoke(ctx context.Context, inputs map[string]any) (ma
 	// different answer (TOCTOU). The validated IP is captured
 	// from the proxy SSRF check above (proxyIP).
 	var client *http.Client
-	if proxyStr != "" {
-		proxyURL := mustParseProxy(proxyStr)
+	if proxyURL != nil {
 		pinnedProxyDialer := &net.Dialer{
 			Timeout:   timeout,
 			KeepAlive: 30 * time.Second,
@@ -220,7 +310,7 @@ func (i *InvokeComponent) Invoke(ctx context.Context, inputs map[string]any) (ma
 				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 					// When the transport dials the proxy, addr is
 					// "<proxy_host>:<proxy_port>". Replace the
-					// host with the validated public IP while
+					// host with the validated IP while
 					// keeping the original port. Any other dial
 					// (e.g. a redirect hop the no-redirect policy
 					// would have blocked) falls through to the
@@ -239,7 +329,7 @@ func (i *InvokeComponent) Invoke(ctx context.Context, inputs map[string]any) (ma
 			CheckRedirect: noRedirects,
 		}
 	} else {
-		// Direct path: pin to the validated public IP, disable
+		// Direct path: pin to the validated IP, disable
 		// redirects, and apply the OTel transport. PinnedHTTPClient
 		// sets its own timeout; we re-wrap with otelhttp so the
 		// request gets a child span + W3C traceparent injected.
@@ -248,9 +338,6 @@ func (i *InvokeComponent) Invoke(ctx context.Context, inputs map[string]any) (ma
 		pinned.CheckRedirect = noRedirects
 		client = pinned
 	}
-	_ = proxyHost
-	_ = proxyIP
-
 	// a generic HTTP client node in the canvas DSL — operators wire it
 	// to arbitrary endpoints. SSRF surface is limited to operators
 	// (not end users), and outbound traffic is rate-limited by the
@@ -270,41 +357,105 @@ func (i *InvokeComponent) Invoke(ctx context.Context, inputs map[string]any) (ma
 		return nil, fmt.Errorf("Invoke: read body: %w", err)
 	}
 
-	hdr := make(map[string]string, len(resp.Header))
-	for k, vs := range resp.Header {
-		// First value only — multi-value headers are uncommon in
-		// canvas-DSL HTTP responses, and the param contract specifies
-		// a string map.
-		if len(vs) > 0 {
-			hdr[k] = vs[0]
-		}
-	}
-
 	bodyStr := string(bodyBytes)
+	if resp.StatusCode >= http.StatusBadRequest {
+		return map[string]any{"result": bodyStr}, fmt.Errorf("Invoke: HTTP %d: %s", resp.StatusCode, bodyStr)
+	}
 
 	// Clean HTML from response body when clean_html input is set.
 	if cleanHTML, _ := inputs["clean_html"].(bool); cleanHTML {
 		bodyStr = stripHTMLTags(bodyStr)
 	}
 
-	// Parse body according to the requested datatype.
-	datatype, _ := inputs["datatype"].(string)
-	if datatype == "" {
-		// Infer from Content-Type header.
-		ct := resp.Header.Get("Content-Type")
-		if strings.Contains(ct, "application/json") {
-			datatype = "json"
-		} else {
-			datatype = "text"
+	return map[string]any{
+		"result": bodyStr,
+	}, nil
+}
+
+// GetInputForm returns the variables an Invoke node accepts from the
+// surrounding canvas. The HTTP method, URL, headers, and timeout are node
+// configuration, while variables are supplied at run time.
+func (i *InvokeComponent) GetInputForm() map[string]any {
+	form := make(map[string]any)
+	variables, _ := i.params["variables"].([]any)
+	for _, raw := range variables {
+		variable, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		ref := strings.TrimSpace(stringParam(variable["ref"]))
+		if ref == "" {
+			continue
+		}
+		name := strings.TrimSpace(stringParam(variable["key"]))
+		if name == "" {
+			name = ref
+		}
+		form[ref] = map[string]any{"type": "line", "name": name}
+	}
+	return form
+}
+
+func (i *InvokeComponent) mergeInputs(inputs map[string]any) map[string]any {
+	merged := cloneInvokeParams(i.params)
+	for key, value := range inputs {
+		if _, configured := merged[key]; !configured {
+			merged[key] = value
 		}
 	}
+	return merged
+}
 
-	return map[string]any{
-		"status":   resp.StatusCode,
-		"body":     bodyStr,
-		"headers":  hdr,
-		"datatype": datatype,
-	}, nil
+func cloneInvokeParams(params map[string]any) map[string]any {
+	cloned := make(map[string]any, len(params))
+	for key, value := range params {
+		cloned[key] = value
+	}
+	return cloned
+}
+
+func invokeHeaders(raw any) (map[string]any, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	if headers, ok := raw.(map[string]any); ok {
+		return headers, nil
+	}
+	text, ok := raw.(string)
+	if !ok {
+		zap.L().Warn("Invoke headers ignored: unsupported type", zap.String("type", fmt.Sprintf("%T", raw)))
+		return nil, nil
+	}
+	if strings.TrimSpace(text) == "" {
+		return nil, nil
+	}
+	var decoded any
+	if err := json.Unmarshal([]byte(text), &decoded); err != nil {
+		zap.L().Warn("Invoke headers ignored: invalid JSON", zap.Error(err))
+		return nil, nil
+	}
+	headers, ok := decoded.(map[string]any)
+	if !ok {
+		zap.L().Warn("Invoke headers ignored: decoded type", zap.String("type", fmt.Sprintf("%T", decoded)))
+		return nil, nil
+	}
+	return headers, nil
+}
+
+func validateInvokeURL(rawURL string) (hostname, resolvedIP string, err error) {
+	if !common.AllowConfiguredPrivateHost() {
+		return common.AssertURLSafe(rawURL)
+	}
+	if err := common.AssertURLSchemeSafe(rawURL); err != nil {
+		return "", "", err
+	}
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return "", "", err
+	}
+	hostname = parsed.Hostname()
+	resolvedIP, err = common.ResolveHostPin(hostname)
+	return hostname, resolvedIP, err
 }
 
 // invokeSSRFError builds the _ERROR output the canvas uses to route
@@ -318,10 +469,8 @@ func invokeSSRFError(kind, raw string, err error) map[string]any {
 		zap.Error(err),
 	)
 	return map[string]any{
-		"_ERROR":  "URL not valid",
-		"status":  0,
-		"body":    "",
-		"headers": map[string]string{},
+		"_ERROR": "URL not valid",
+		"result": nil,
 	}
 }
 
@@ -347,8 +496,8 @@ func sanitizeLogURL(raw string) string {
 
 // Stream is a synchronous facade over Invoke. Real streaming
 // (chunked transfer as it arrives) is a future enhancement.
-func (i *InvokeComponent) Stream(ctx context.Context, inputs map[string]any) (<-chan map[string]any, error) {
-	out, err := i.Invoke(ctx, inputs)
+func (i *InvokeComponent) Stream(ctx context.Context, db *gorm.DB, inputs map[string]any) (<-chan map[string]any, error) {
+	out, err := i.Invoke(ctx, db, inputs)
 	if err != nil {
 		return nil, err
 	}
@@ -377,29 +526,8 @@ func (i *InvokeComponent) Inputs() map[string]string {
 // Outputs returns the response surface.
 func (i *InvokeComponent) Outputs() map[string]string {
 	return map[string]string{
-		"status":   "HTTP status code (int).",
-		"body":     "Response body (string, truncated at 16 MiB).",
-		"headers":  "Response headers (first value per key).",
-		"datatype": "Inferred response datatype: 'json' | 'text' | 'html'.",
+		"result": "Response body as text.",
 	}
-}
-
-// mustParseProxy parses a proxy URL string. We keep this helper here
-// (rather than calling url.Parse inline) so the panic-on-bad-input
-// behavior is uniform across the package — proxy strings are operator-
-// configured, a malformed one is a deployment error worth crashing
-// loud on.
-func mustParseProxy(raw string) *url.URL {
-	u, err := url.Parse(raw)
-	if err != nil {
-		panic(fmt.Sprintf("Invoke: invalid proxy URL %q: %v", raw, err))
-	}
-	// Defensive check: net/http.ProxyURL will silently no-op on a
-	// URL with no Host. Surface a clear panic instead.
-	if u.Host == "" {
-		panic(fmt.Sprintf("Invoke: proxy URL %q has no host", raw))
-	}
-	return u
 }
 
 // stripHTMLTags removes HTML tags from the input string. This is a

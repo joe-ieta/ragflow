@@ -14,6 +14,8 @@
 //  limitations under the License.
 //
 
+//go:build cgo
+
 package rag_analyzer
 
 /*
@@ -92,6 +94,18 @@ func (a *Analyzer) SetEnablePosition(enablePosition bool) {
 		return
 	}
 	C.RAGAnalyzer_SetEnablePosition(a.handle, C.bool(enablePosition))
+}
+
+// SetLanguage configures the Snowball stemmer for the given language (e.g. "English", "Dutch").
+// Diacritic-folding languages ("Slovak", "Czech") disable stemming and
+// lemmatization instead; other unmapped languages keep the previous stemmer.
+func (a *Analyzer) SetLanguage(language string) {
+	if a.handle == nil {
+		return
+	}
+	cLang := C.CString(language)
+	defer C.free(unsafe.Pointer(cLang))
+	C.RAGAnalyzer_SetLanguage(a.handle, cLang)
 }
 
 // Analyze analyzes the input text and returns all tokens
@@ -250,9 +264,9 @@ func (a *Analyzer) GetTermTag(term string) string {
 	return C.GoString(cResult)
 }
 
-// Copy creates a new independent analyzer instance from the current one
-// The new instance shares the loaded dictionaries but has independent internal state
-// This is useful for creating per-request analyzer instances in concurrent environments
+// Copy creates a new independent analyzer instance from the current one.
+// The instance shares the tokenizer dictionaries and owns an independent OpenCC converter.
+// This is useful for creating per-request analyzer instances in concurrent environments.
 func (a *Analyzer) Copy() *Analyzer {
 	if a.handle == nil {
 		return nil

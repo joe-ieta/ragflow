@@ -29,92 +29,132 @@
 package handler
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
 	"ragflow/internal/agent/canvas"
+	"ragflow/internal/agent/component"
 	"ragflow/internal/agent/dsl"
 	"ragflow/internal/agent/runtime"
 	"ragflow/internal/common"
 	"ragflow/internal/dao"
+	"ragflow/internal/entity/models"
+	"ragflow/internal/permission"
 )
 
 // GetComponentInputForm GET /api/v1/agents/:canvas_id/components/:component_id/input-form
 func (h *AgentHandler) GetComponentInputForm(c *gin.Context) {
-	user, code, msg := GetUser(c)
-	if code != common.CodeSuccess {
-		jsonError(c, code, msg)
-		return
-	}
 	canvasID := c.Param("canvas_id")
 	componentID := c.Param("component_id")
 	if canvasID == "" || componentID == "" {
-		jsonError(c, common.CodeArgumentError, "`canvas_id` and `component_id` are required.")
+		common.RespondError(c, common.CodeArgumentError, "`canvas_id` and `component_id` are required.")
 		return
 	}
 
-	cv, err := h.loader.LoadCanvasByID(c.Request.Context(), user.ID, canvasID)
+	cv, err := h.loader.LoadCanvasByID(c.Request.Context(), canvasID)
 	if err != nil {
-		if err == dao.ErrUserCanvasNotFound {
-			jsonError(c, common.CodeOperatingError, canvasNoAccessMessage)
+		if errors.Is(err, dao.ErrUserCanvasNotFound) {
+			common.RespondError(c, common.CodeOperatingError, canvasNoAccessMessage)
 			return
 		}
-		jsonError(c, common.CodeServerError, err.Error())
+		common.RespondError(c, common.CodeServerError, err.Error())
 		return
 	}
 
-	form, err := dsl.ExtractComponentInputForm(cv.DSL, componentID)
+	form, err := h.componentInputForm(c.Request.Context(), cv.DSL, componentID)
 	if err != nil {
 		mapDSLError(c, componentID, err)
 		return
 	}
-	c.JSON(200, gin.H{
-		"code":    common.CodeSuccess,
-		"data":    form,
-		"message": "success",
-	})
+	common.RespondSuccess(c, form, "success")
 }
 
-// DebugComponent POST /api/v1/agents/:canvas_id/components/:component_id/debug
-//
-// Body shape (python parity): {"params": {"input_name": {"value": ...}, ...}}
-//
-// The python reference calls `component.invoke(**{k: o["value"] for k, o in
-// req["params"].items()})`. We replicate this by flattening each param's
-// "value" field into the Invoke inputs map.
+// componentInputForm returns the input-form schema for a single component.
+// It first tries the params.inputs stored in the DSL; if the component
+// does not define one (e.g. Agent components that generate it dynamically),
+// it instantiates the runtime component and calls its GetInputForm method.
+// This mirrors Python's Canvas.get_component_input_form which invokes the
+// component's own get_input_form when the static field is absent.
+func (h *AgentHandler) componentInputForm(ctx context.Context, dslMap map[string]any, componentID string) (map[string]any, error) {
+	form, err := dsl.ExtractComponentInputForm(dslMap, componentID)
+	if err == nil {
+		return form, nil
+	}
+	if !errors.Is(err, dsl.ErrMissingInputForm) {
+		return nil, err
+	}
+
+	name, err := dsl.ExtractComponentName(dslMap, componentID)
+	if err != nil {
+		return nil, err
+	}
+	params, _ := dsl.ExtractComponentParams(dslMap, componentID)
+	comp, err := runtime.DefaultFactory()(name, params)
+	if err != nil {
+		return nil, fmt.Errorf("%w: component factory: %w", dsl.ErrMalformedDSL, err)
+	}
+	getter, ok := comp.(interface{ GetInputForm() map[string]any })
+	if !ok {
+		return nil, dsl.ErrMissingInputForm
+	}
+	form = getter.GetInputForm()
+	if form == nil {
+		form = map[string]any{}
+	}
+	return form, nil
+}
+
+// DebugComponent handles POST /api/v1/agents/:canvas_id/components/:component_id/debug.
+// It flattens params.*.value into component inputs and returns the debug outputs.
+// An Agent request with include_model_inputs=true requires update permission and
+// wraps outputs with request-local model-input diagnostics, including on failure.
 func (h *AgentHandler) DebugComponent(c *gin.Context) {
 	user, code, msg := GetUser(c)
 	if code != common.CodeSuccess {
-		jsonError(c, code, msg)
+		common.RespondError(c, code, msg)
 		return
 	}
 	canvasID := c.Param("canvas_id")
 	componentID := c.Param("component_id")
 	if canvasID == "" || componentID == "" {
-		jsonError(c, common.CodeArgumentError, "`canvas_id` and `component_id` are required.")
+		common.RespondError(c, common.CodeArgumentError, "`canvas_id` and `component_id` are required.")
 		return
 	}
 
 	var body struct {
-		Params map[string]map[string]any `json:"params"`
+		Params             map[string]map[string]any `json:"params"`
+		IncludeModelInputs json.RawMessage           `json:"include_model_inputs"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
-		jsonError(c, common.CodeArgumentError, "Invalid request: "+err.Error())
+		common.RespondError(c, common.CodeArgumentError, "Invalid request: "+err.Error())
 		return
 	}
 	if body.Params == nil {
-		jsonError(c, common.CodeArgumentError, "`params` is required.")
+		common.RespondError(c, common.CodeArgumentError, "`params` is required.")
+		return
+	}
+	includeModelInputs := false
+	switch strings.TrimSpace(string(body.IncludeModelInputs)) {
+	case "", "false":
+	case "true":
+		includeModelInputs = true
+	default:
+		common.RespondError(c, common.CodeArgumentError, "`include_model_inputs` must be a boolean.")
 		return
 	}
 
-	cv, err := h.loader.LoadCanvasByID(c.Request.Context(), user.ID, canvasID)
+	cv, err := h.loader.LoadCanvasByID(c.Request.Context(), canvasID)
 	if err != nil {
-		if err == dao.ErrUserCanvasNotFound {
-			jsonError(c, common.CodeOperatingError, canvasNoAccessMessage)
+		if errors.Is(err, dao.ErrUserCanvasNotFound) {
+			common.RespondError(c, common.CodeOperatingError, canvasNoAccessMessage)
 			return
 		}
-		jsonError(c, common.CodeServerError, err.Error())
+		common.RespondError(c, common.CodeServerError, err.Error())
 		return
 	}
 
@@ -137,12 +177,12 @@ func (h *AgentHandler) DebugComponent(c *gin.Context) {
 	inputs := make(map[string]any, len(body.Params))
 	for k, v := range body.Params {
 		if v == nil {
-			jsonError(c, common.CodeArgumentError, "`params."+k+".value` is required.")
+			common.RespondError(c, common.CodeArgumentError, "`params."+k+".value` is required.")
 			return
 		}
 		value, ok := v["value"]
 		if !ok {
-			jsonError(c, common.CodeArgumentError, "`params."+k+".value` is required.")
+			common.RespondError(c, common.CodeArgumentError, "`params."+k+".value` is required.")
 			return
 		}
 		inputs[k] = value
@@ -150,13 +190,27 @@ func (h *AgentHandler) DebugComponent(c *gin.Context) {
 
 	factory := runtime.DefaultFactory()
 	if factory == nil {
-		jsonError(c, common.CodeServerError, "component factory not initialised")
+		common.RespondError(c, common.CodeServerError, "component factory not initialised")
 		return
 	}
 	comp, err := factory(name, dslParams)
 	if err != nil {
-		jsonError(c, common.CodeDataError, "component factory: "+err.Error())
+		common.RespondError(c, common.CodeDataError, "component factory: "+err.Error())
 		return
+	}
+	if includeModelInputs {
+		if _, ok := comp.(*component.AgentComponent); !ok {
+			common.RespondError(c, common.CodeArgumentError, "Model inputs are available only for Agent components.")
+			return
+		}
+		if err := permission.NewDatabaseChecker(dao.DB).CheckResource(c.Request.Context(), permission.ResourceRef{Kind: permission.ResourceKindCanvas, ID: canvasID}, permission.OperationUpdate); err != nil {
+			if errors.Is(err, permission.ErrResourceNotFound) || errors.Is(err, permission.ErrPermissionDenied) {
+				common.RespondError(c, common.CodeOperatingError, canvasNoAccessMessage)
+			} else {
+				common.RespondError(c, common.CodeServerError, err.Error())
+			}
+			return
+		}
 	}
 
 	// D4: skip set_debug_inputs (python-only LLM debug hook). The
@@ -166,19 +220,60 @@ func (h *AgentHandler) DebugComponent(c *gin.Context) {
 	// from the request context. We attach a fresh one here so
 	// debug works on a single component without standing up the
 	// full canvas compile.
-	invokeCtx := runtime.WithState(c.Request.Context(), canvas.NewCanvasState("debug-"+componentID, "debug-task"))
-
-	outputs, err := comp.Invoke(invokeCtx, inputs)
-	if err != nil {
-		jsonError(c, common.CodeServerError, "invoke: "+err.Error())
-		return
+	//
+	// Seed the authenticated caller identity (sys.user_id / sys.tenant_id)
+	// through the same entry the run bootstrap uses, so components that
+	// authorize against it (e.g. knowledge retrieval) and components that
+	// resolve LLM credentials from the tenant tables (e.g. AgentComponent)
+	// behave in single-component debug mode exactly as they do in a real
+	// run. Mirrors Python's @add_tenant_id_to_kwargs decorator and keeps the
+	// two paths from drifting. The request body must not override either key.
+	//
+	// Also seed cpnID@param inputs into state.Outputs so a single-component
+	// debug can resolve the {{cpn@param}} references its prompt/template
+	// declares (e.g. Agent reading an upstream Retrieval's
+	// formalized_content) without running the upstream components. Split on
+	// the first '@' because cpn IDs may contain ':' but never '@'; SetVar
+	// nests any dotted tail the same way getVarLocked reads it back.
+	debugState := canvas.NewCanvasState("debug-"+componentID, "debug-task")
+	debugState.SeedIdentity(user.ID, user.ID)
+	for key, value := range inputs {
+		switch {
+		case strings.HasPrefix(key, "sys.") && key != "sys.tenant_id" && key != "sys.user_id":
+			debugState.SetSys(strings.TrimPrefix(key, "sys."), value)
+		case strings.Contains(key, "@"):
+			if idx := strings.Index(key, "@"); idx > 0 && idx < len(key)-1 {
+				debugState.SetVar(key[:idx], key[idx+1:], value)
+			}
+		}
+	}
+	// Permission checks in Retrieval use the authenticated caller and the
+	// canvas whose component is being debugged. Set these after copying inputs
+	// so request parameters cannot impersonate another user or canvas.
+	debugState.SetSys("canvas_id", cv.ID)
+	debugState.SetSys("user_id", user.ID)
+	invokeCtx := runtime.WithState(c.Request.Context(), debugState)
+	var capture *models.ModelInputCapture
+	if includeModelInputs {
+		invokeCtx, capture = models.WithModelInputCapture(invokeCtx)
+		defer capture.Finalize()
 	}
 
-	c.JSON(200, gin.H{
-		"code":    common.CodeSuccess,
-		"data":    outputs,
-		"message": "success",
+	outputs, err := runtime.TrackElapsed(name, func() (map[string]any, error) {
+		return comp.Invoke(invokeCtx, dao.DB, inputs)
 	})
+	if err != nil {
+		common.RespondError(c, common.CodeServerError, "invoke: "+err.Error())
+		return
+	}
+	var data any = outputs
+	if capture != nil {
+		data = struct {
+			Outputs     map[string]any     `json:"outputs"`
+			ModelInputs models.ModelInputs `json:"model_inputs"`
+		}{Outputs: outputs, ModelInputs: capture.Finalize()}
+	}
+	common.RespondSuccess(c, data, "success")
 }
 
 // mapDSLError translates a dsl extractor error into a 102 envelope.
@@ -189,12 +284,12 @@ func (h *AgentHandler) DebugComponent(c *gin.Context) {
 func mapDSLError(c *gin.Context, componentID string, err error) {
 	switch {
 	case errors.Is(err, dsl.ErrComponentNotFound):
-		jsonError(c, common.CodeDataError, "component not found: "+componentID)
+		common.RespondError(c, common.CodeDataError, "component not found: "+componentID)
 	case errors.Is(err, dsl.ErrMissingInputForm):
-		jsonError(c, common.CodeDataError, "component has no input_form: "+componentID)
+		common.RespondError(c, common.CodeDataError, "component has no params.inputs: "+componentID)
 	case errors.Is(err, dsl.ErrMalformedDSL):
-		jsonError(c, common.CodeDataError, "malformed dsl: "+err.Error())
+		common.RespondError(c, common.CodeDataError, "malformed dsl: "+err.Error())
 	default:
-		jsonError(c, common.CodeServerError, "internal: "+err.Error())
+		common.RespondError(c, common.CodeServerError, "internal: "+err.Error())
 	}
 }

@@ -43,22 +43,35 @@ func (f *ModelFactory) CreateModelDriver(providerName string, baseURL map[string
 		return NewMoonshotModel(baseURL, urlSuffix), nil
 	case "minimax":
 		return NewMinimaxModel(baseURL, urlSuffix), nil
-	case "gitee":
+	case "giteeai":
 		return NewGiteeModel(baseURL, urlSuffix), nil
 	case "siliconflow":
 		return NewSiliconflowModel(baseURL, urlSuffix), nil
-	case "google":
+	case "gemini":
 		return NewGoogleModel(baseURL, urlSuffix), nil
-	case "aliyun":
+	case "tongyi-qianwen":
 		return NewAliyunModel(baseURL, urlSuffix), nil
 	case "volcengine":
 		return NewVolcEngine(baseURL, urlSuffix), nil
 	case "vllm":
 		return NewVllmModel(baseURL, urlSuffix), nil
+	case "openai-api-compatible":
+		return NewOpenAIAPICompatibleModel(baseURL, urlSuffix), nil
+	case "systemone":
+		// Not chat-completions-shaped: this provider speaks TypeSafe System One,
+		// where one request carries many questions and the answer is a labelled
+		// verdict per question rather than a message.
+		return NewSystemOneModel(baseURL, urlSuffix), nil
+	case "mws":
+		return NewMWSModel(baseURL, urlSuffix), nil
 	case "xai":
 		return NewXAIModel(baseURL, urlSuffix), nil
-	case "lmstudio":
+	case "hubris":
+		return NewHubrisModel(baseURL, urlSuffix), nil
+	case "lm-studio":
 		return NewLmStudioModel(baseURL, urlSuffix), nil
+	case "llmman":
+		return NewLlmmanModel(baseURL, urlSuffix), nil
 	case "ollama":
 		return NewOllamaModel(baseURL, urlSuffix), nil
 	case "openai":
@@ -73,13 +86,17 @@ func (f *ModelFactory) CreateModelDriver(providerName string, baseURL map[string
 		return NewOpenRouterModel(baseURL, urlSuffix), nil
 	case "huggingface":
 		return NewHuggingFaceModel(baseURL, urlSuffix), nil
-	case "baidu":
+	case "baiduyiyan":
 		return NewBaiduModel(baseURL, urlSuffix), nil
+	case "cheaper inference":
+		return NewCheaperInferenceModel(baseURL, urlSuffix), nil
 	case "cohere":
 		return NewCoHereModel(baseURL, urlSuffix), nil
 	case "cometapi":
 		return NewCometAPIModel(baseURL, urlSuffix), nil
-	case "fishaudio":
+	case "daoxe":
+		return NewDaoxeModel(baseURL, urlSuffix), nil
+	case "fish audio":
 		return NewFishAudioModel(baseURL, urlSuffix), nil
 	case "mistral":
 		return NewMistralModel(baseURL, urlSuffix), nil
@@ -101,38 +118,53 @@ func (f *ModelFactory) CreateModelDriver(providerName string, baseURL map[string
 		return NewModelScopeModel(baseURL, urlSuffix), nil
 	case "longcat":
 		return NewLongCatModel(baseURL, urlSuffix), nil
-	case "hunyuan":
+	case "tencent hunyuan":
 		return NewHunyuanModel(baseURL, urlSuffix), nil
 	case "tokenpony":
 		return NewTokenPonyModel(baseURL, urlSuffix), nil
 	case "tokenhub":
 		return NewTokenHubModel(baseURL, urlSuffix), nil
-	case "novita":
+	case "demon route":
+		return NewDemonRouteModel(baseURL, urlSuffix), nil
+	case "trustedrouter":
+		return NewTrustedRouterModel(baseURL, urlSuffix), nil
+	case "ai stupid level":
+		return NewAIStupidLevelModel(baseURL, urlSuffix), nil
+	case "novitaai":
 		return NewNovitaModel(baseURL, urlSuffix), nil
 	case "avian":
 		return NewAvianModel(baseURL, urlSuffix), nil
+	case "ragcon":
+		return NewRAGconModel(baseURL, urlSuffix), nil
 	case "replicate":
 		return NewReplicateModel(baseURL, urlSuffix), nil
 	case "togetherai":
 		return NewTogetherAIModel(baseURL, urlSuffix), nil
 	case "ppio":
 		return NewPPIOModel(baseURL, urlSuffix), nil
-	case "voyage":
+	case "voyage ai":
 		return NewVoyageModel(baseURL, urlSuffix), nil
-	case "paddleocr.net":
+	case "paddleocr":
 		return NewPaddleOCRModel(baseURL, urlSuffix), nil
-	case "xunfei":
+	case "somark":
+		return NewSoMarkModel(baseURL, urlSuffix), nil
+	case "xunfei spark":
 		return NewXunFeiModel(baseURL, urlSuffix), nil
 	case "deepinfra":
 		return NewDeepInfraModel(baseURL, urlSuffix), nil
 	case "mineru.net":
 		return NewMinerUModel(baseURL, urlSuffix), nil
-	case "jiekouai":
+	case "jiekou.ai":
 		return NewJieKouAIModel(baseURL, urlSuffix), nil
 	case "302.ai":
 		return NewAI302Model(baseURL, urlSuffix), nil
 	case "mineru":
 		return NewMinerLocalUModel(baseURL, urlSuffix), nil
+	case "monkeyocrv2":
+		return NewMonkeyOCRv2Model(baseURL, urlSuffix), nil
+	case "monkeyocr":
+		// MonkeyOCR's RAGFlow adapter uses the same /file_parse ZIP protocol as MinerU.
+		return NewMonkeyOCRModel(baseURL, urlSuffix), nil
 	case "futurmix":
 		return NewFuturMixModel(baseURL, urlSuffix), nil
 	case "perplexity":
@@ -143,8 +175,10 @@ func (f *ModelFactory) CreateModelDriver(providerName string, baseURL map[string
 		return NewN1NModel(baseURL, urlSuffix), nil
 	case "bedrock":
 		return NewBedrockModel(baseURL, urlSuffix), nil
-	case "paddleocr":
+	case "paddleocr.local":
 		return NewPaddleOCRLocalModel(baseURL, urlSuffix), nil
+	case "minicpm-ocr":
+		return NewMiniCPMOCRModel(baseURL, urlSuffix), nil
 	case "orcarouter":
 		return NewOrcaRouterModel(baseURL, urlSuffix), nil
 	case "huaweicloud":
@@ -153,6 +187,40 @@ func (f *ModelFactory) CreateModelDriver(providerName string, baseURL map[string
 		return NewQiniuModel(baseURL, urlSuffix), nil
 	case "xiaomi":
 		return NewXiaomiModel(baseURL, urlSuffix), nil
+	case "funasr":
+		return NewFunASRModel(baseURL, urlSuffix), nil
+	case "greenpt":
+		return NewGreenPTModel(baseURL, urlSuffix), nil
+	case "synthorai":
+		return NewSynthoraiModel(baseURL, urlSuffix), nil
+	case "radeon cloud":
+		return NewRadeonCloudModel(baseURL, urlSuffix), nil
+	case "anonrouter":
+		return NewAnonRouterModel(baseURL, urlSuffix), nil
+	case "api-route":
+		return NewApiRouteModel(baseURL, urlSuffix), nil
+	case "opper":
+		return NewOpperModel(baseURL, urlSuffix), nil
+	case "empiriolabs ai":
+		return NewEmpirioLabsModel(baseURL, urlSuffix), nil
+	case "runcrate":
+		return NewRuncrateModel(baseURL, urlSuffix), nil
+	case "worldrouter":
+		return NewWorldRouterModel(baseURL, urlSuffix), nil
+	case "cloudgpu":
+		return NewCloudGPUModel(baseURL, urlSuffix), nil
+	case "obscurify.ai":
+		return NewObscurifyModel(baseURL, urlSuffix), nil
+	case "cheapaimodel":
+		return NewCheapaimodelModel(baseURL, urlSuffix), nil
+	case "new api":
+		return NewNewAPIModel(baseURL, urlSuffix), nil
+	case "hostinger router":
+		return NewHostingerRouterModel(baseURL, urlSuffix), nil
+	case "wally":
+		return NewWallyModel(baseURL, urlSuffix), nil
+	case "synap":
+		return NewSynapModel(baseURL, urlSuffix), nil
 	default:
 		return NewDummyModel(baseURL, urlSuffix), nil
 	}

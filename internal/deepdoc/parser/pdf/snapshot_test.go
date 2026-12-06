@@ -8,10 +8,10 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"ragflow/internal/common"
 	lyt "ragflow/internal/deepdoc/parser/pdf/layout"
 	pdf "ragflow/internal/deepdoc/parser/pdf/type"
 	"sort"
-	"strconv"
 	"strings"
 	"testing"
 )
@@ -49,7 +49,7 @@ func TestSnapshotStageComparison(t *testing.T) {
 
 			// Run Go lyt.TextMerge with default params
 			meanH := map[int]float64{0: avg(s1.MeanHeight)}
-			merged := lyt.TextMerge(goBoxes, meanH, 3)
+			merged := lyt.TextMerge(goBoxes, meanH)
 
 			// Compare counts
 			if len(merged) > 0 {
@@ -61,7 +61,11 @@ func TestSnapshotStageComparison(t *testing.T) {
 
 			// Run Go lyt.NaiveVerticalMerge
 			meanW := map[int]float64{0: avg(s1.MeanWidth)}
-			vm := lyt.NaiveVerticalMerge(merged, meanH, meanW, s1.IsEnglish)
+			pageEnglish := map[int]bool{}
+			if s1.IsEnglish {
+				pageEnglish[0] = true
+			}
+			vm := lyt.NaiveVerticalMerge(merged, meanH, meanW, pageEnglish)
 			if s6, ok := snap.Stages["_naive_vertical_merge"]; ok {
 				t.Logf("  Go VerticalMerge: %d -> %d boxes (Python: %d->%d)",
 					len(merged), len(vm), s6.BoxesBefore, s6.BoxesAfter)
@@ -151,11 +155,12 @@ func loadSnapshot(t *testing.T, path string) snapshot {
 func snapshotBoxesToGo(sbs []snapshotBox) []pdf.TextBox {
 	boxes := make([]pdf.TextBox, len(sbs))
 	for i, sb := range sbs {
+		sbR, _ := common.ToInt(sb.R)
 		boxes[i] = pdf.TextBox{
 			X0: sb.X0, X1: sb.X1, Top: sb.Top, Bottom: sb.Bottom,
 			Text: sb.Text, PageNumber: sb.PageNumber - 1, // pdfplumber uses 1-based
 			LayoutType: sb.LayoutType, LayoutNo: sb.LayoutNo,
-			ColID: sb.ColID, R: toInt(sb.R),
+			ColID: sb.ColID, R: sbR,
 		}
 	}
 	return boxes
@@ -226,23 +231,6 @@ func TestSnapshotRoundtrip(t *testing.T) {
 			t.Logf("%s: %d stages, %s bytes", name, len(stages),
 				formatBytes(len(data)))
 		})
-	}
-}
-
-func toInt(v interface{}) int {
-	if v == nil {
-		return 0
-	}
-	switch x := v.(type) {
-	case float64:
-		return int(x)
-	case int:
-		return x
-	case string:
-		n, _ := strconv.Atoi(x)
-		return n
-	default:
-		return 0
 	}
 }
 

@@ -25,6 +25,11 @@ import (
 	"context"
 	"fmt"
 	"time"
+
+	"ragflow/internal/agent/chat"
+	"ragflow/internal/common"
+
+	"gorm.io/gorm"
 )
 
 // retryInvoker decorates a ChatInvoker with exponential-backoff
@@ -113,38 +118,82 @@ func unwrapChatInvoker(inv ChatInvoker) ChatInvoker {
 // sleeping initialDelay * 2^attempt between failures. The sleep
 // honours ctx cancellation: a cancelled context aborts the backoff
 // and returns ctx.Err() immediately.
-func (r *retryInvoker) Invoke(ctx context.Context, req ChatInvokeRequest) (*ChatInvokeResponse, error) {
+func (r *retryInvoker) Invoke(ctx context.Context, db *gorm.DB, req ChatInvokeRequest) (*ChatInvokeResponse, error) {
 	if r.inner == nil {
 		return nil, fmt.Errorf("component: retryInvoker: nil inner")
 	}
-	delay := r.initialDelay
-	var lastErr error
-	for attempt := 0; attempt <= r.maxRetries; attempt++ {
-		resp, err := r.inner.Invoke(ctx, req)
-		if err == nil {
-			return resp, nil
+	var resp *ChatInvokeResponse
+	err := common.RetryWithBackoff(ctx, r.maxRetries, r.initialDelay, func() error {
+		r, e := r.inner.Invoke(ctx, db, req)
+		resp = r
+		return e
+	})
+	// On failure, return nil (not the last partial response) so callers
+	// that check err first never dereference a half-formed resp.
+	if err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
+// Stream satisfies chat.StreamingInvoker. It delegates to the inner invoker
+// when it implements chat.StreamingInvoker, or falls back to Invoke.
+func (r *retryInvoker) Stream(ctx context.Context, db *gorm.DB, req ChatInvokeRequest, onDelta func(delta string, isThink bool) error) (*ChatInvokeResponse, error) {
+	if r == nil || r.inner == nil {
+		return nil, fmt.Errorf("component: retryInvoker: nil inner")
+	}
+	if onDelta == nil {
+		onDelta = func(string, bool) error { return nil }
+	}
+
+	streamer, ok := r.inner.(chat.StreamingInvoker)
+	if !ok {
+		resp, err := r.Invoke(ctx, db, req)
+		if err != nil {
+			return nil, err
 		}
-		lastErr = err
-		if attempt == r.maxRetries {
-			break
-		}
-		// Honour ctx cancellation during backoff. A short-circuited
-		// sleep avoids hanging on shutdown when a long initialDelay
-		// would otherwise block the goroutine.
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(delay):
-		}
-		// Cap the doubling at a sane upper bound (1 minute). Without
-		// this a misconfigured initialDelay (e.g. 10s) plus 5 retries
-		// would sleep 10+20+40+80+160 = 310s before giving up.
-		if delay > 0 {
-			delay *= 2
-			if delay > time.Minute {
-				delay = time.Minute
+		if resp != nil {
+			if resp.Thinking != "" {
+				if err := onDelta(resp.Thinking, true); err != nil {
+					return nil, err
+				}
+			}
+			if resp.Content != "" {
+				if err := onDelta(resp.Content, false); err != nil {
+					return nil, err
+				}
 			}
 		}
+		return resp, nil
 	}
-	return nil, fmt.Errorf("component: LLM: chat failed after %d retries: %w", r.maxRetries, lastErr)
+
+	var resp *ChatInvokeResponse
+	var callbackErr error
+	emitted := false
+	err := common.RetryWithBackoff(ctx, r.maxRetries, r.initialDelay, func() error {
+		callbackErr = nil
+		var streamErr error
+		resp, streamErr = streamer.Stream(ctx, db, req, func(delta string, isThink bool) error {
+			if delta != "" {
+				emitted = true
+			}
+			if err := onDelta(delta, isThink); err != nil {
+				callbackErr = err
+				return err
+			}
+			return nil
+		})
+		if callbackErr != nil {
+			return callbackErr
+		}
+		return streamErr
+	}, func(error) bool {
+		return callbackErr == nil && !emitted
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resp, nil
 }
+
+var _ chat.StreamingInvoker = (*retryInvoker)(nil)

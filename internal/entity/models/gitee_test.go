@@ -24,6 +24,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"ragflow/internal/common"
 	"sort"
 	"strings"
 	"testing"
@@ -43,6 +44,220 @@ func initProviderManagerWithGiteeForTest(t *testing.T) {
 
 func newGiteeForListModelsTest(baseURL string) *GiteeModel {
 	return NewGiteeModel(map[string]string{"default": baseURL}, URLSuffix{Models: "models"})
+}
+
+func newGiteeForChatTest(baseURL string) *GiteeModel {
+	return NewGiteeModel(map[string]string{"default": baseURL}, URLSuffix{Chat: "chat/completions"})
+}
+
+func TestGiteeGetParseFileReturnsSuccessfulTask(t *testing.T) {
+	withSSRFBypass(t)
+	polls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/task/task-123/status" {
+			t.Errorf("request = %s %s, want GET /task/task-123/status", r.Method, r.URL.Path)
+		}
+		polls++
+		status := "in_progress"
+		if polls == 2 {
+			status = "success"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"task_id": "task-123",
+			"status":  status,
+			"output": map[string]interface{}{
+				"segments": []map[string]interface{}{{"index": 0, "content": "parsed text"}},
+			},
+		})
+	}))
+	defer server.Close()
+
+	model := NewGiteeModel(map[string]string{"default": server.URL}, URLSuffix{})
+	apiKey, taskID := "test-key", "task-123"
+	result, err := model.getParseFile(t.Context(), &server.URL, &apiKey, &taskID, 0, 2)
+	if err != nil {
+		t.Fatalf("getParseFile: %v", err)
+	}
+	if result == nil {
+		t.Fatal("getParseFile result = nil, want successful task")
+	}
+	if result.Status != "success" {
+		t.Fatalf("task status = %q, want success", result.Status)
+	}
+	if polls != 2 {
+		t.Fatalf("poll count = %d, want 2", polls)
+	}
+}
+
+func TestGiteeGetParseFileRejectsFailedAndUnfinishedTasks(t *testing.T) {
+	withSSRFBypass(t)
+	for _, tc := range []struct {
+		name      string
+		status    string
+		wantError string
+	}{
+		{name: "failure", status: "failure", wantError: "Gitee parse task task-123: failure"},
+		{name: "cancelled", status: "cancelled", wantError: "Gitee parse task task-123: cancelled"},
+		{name: "timeout", status: "in_progress", wantError: "timed out waiting for Gitee parse task task-123"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_ = json.NewEncoder(w).Encode(map[string]string{"status": tc.status})
+			}))
+			defer server.Close()
+
+			model := NewGiteeModel(map[string]string{"default": server.URL}, URLSuffix{})
+			apiKey, taskID := "test-key", "task-123"
+			_, err := model.getParseFile(t.Context(), &server.URL, &apiKey, &taskID, 0, 1)
+			if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("getParseFile error = %v, want %q", err, tc.wantError)
+			}
+		})
+	}
+}
+
+func TestGiteeParseFileReturnsTaskID(t *testing.T) {
+	withSSRFBypass(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/async/documents/parse":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"task_id": "task-123", "status": "waiting"})
+		case r.Method == http.MethodGet && r.URL.Path == "/task/task-123/status":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"task_id": "task-123", "status": "success"})
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	model := NewGiteeModel(map[string]string{"default": server.URL}, URLSuffix{
+		DocumentParse: "async/documents/parse",
+	})
+	apiKey, modelName := "test-key", "MinerU2.5"
+	response, err := model.ParseFile(t.Context(), &modelName, []byte("file content"), nil, &APIConfig{ApiKey: &apiKey}, nil, nil)
+	if err != nil {
+		t.Fatalf("ParseFile: %v", err)
+	}
+	if response == nil || response.TaskID != "task-123" {
+		t.Fatalf("ParseFile response = %#v, want task_id task-123", response)
+	}
+}
+
+func TestGiteeShowTaskReadsParsedSegments(t *testing.T) {
+	withSSRFBypass(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/task/task-123" {
+			t.Errorf("request = %s %s, want GET /task/task-123", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"task_id": "task-123",
+			"status":  "success",
+			"output": map[string]interface{}{
+				"segments": []map[string]interface{}{{"index": 1, "content": "parsed text"}},
+			},
+		})
+	}))
+	defer server.Close()
+
+	apiKey := "test-key"
+	model := NewGiteeModel(map[string]string{"default": server.URL}, URLSuffix{Task: "task"})
+	response, err := model.ShowTask(t.Context(), "task-123", &APIConfig{ApiKey: &apiKey})
+	if err != nil {
+		t.Fatalf("ShowTask: %v", err)
+	}
+	if len(response.Segments) != 1 || response.Segments[0].Content != "parsed text" {
+		t.Fatalf("ShowTask segments = %#v, want parsed text", response.Segments)
+	}
+}
+
+func TestGiteeBalanceRejectsMalformedBalanceWithoutPanicking(t *testing.T) {
+	withSSRFBypass(t)
+	cases := []struct {
+		name string
+		body string
+	}{
+		{name: "missing balance", body: `{}`},
+		{name: "null balance", body: `{"balance":null}`},
+		{name: "string balance", body: `{"balance":"10"}`},
+		{name: "object balance", body: `{"balance":{}}`},
+	}
+	apiKey := "test-key"
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer server.Close()
+
+			model := NewGiteeModel(map[string]string{"default": server.URL}, URLSuffix{Balance: "balance"})
+			var callErr error
+			var panicValue any
+			func() {
+				defer func() { panicValue = recover() }()
+				_, callErr = model.Balance(t.Context(), &APIConfig{ApiKey: &apiKey})
+			}()
+			if panicValue != nil {
+				t.Fatalf("Balance panicked for malformed response: %v", panicValue)
+			}
+			if callErr == nil {
+				t.Fatal("Balance error = nil, want malformed response error")
+			}
+		})
+	}
+}
+
+func TestGiteeBalanceParsesNumericBalance(t *testing.T) {
+	withSSRFBypass(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"balance":12.5}`)
+	}))
+	defer server.Close()
+
+	apiKey := "test-key"
+	model := NewGiteeModel(map[string]string{"default": server.URL}, URLSuffix{Balance: "balance"})
+	response, err := model.Balance(t.Context(), &APIConfig{ApiKey: &apiKey})
+	if err != nil {
+		t.Fatalf("Balance: %v", err)
+	}
+	if response["balance"] != 12.5 || response["currency"] != "CNY" {
+		t.Fatalf("Balance response = %#v, want balance 12.5 CNY", response)
+	}
+}
+
+func TestGiteeStreamAcceptsTerminalWithoutDelta(t *testing.T) {
+	withSSRFBypass(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("method=%s, want POST", r.Method)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, `data: {"choices":[{"finish_reason":"stop"}]}`+"\n\n"+
+			`data: [DONE]`+"\n\n")
+	}))
+	defer srv.Close()
+
+	apiKey := "test-key"
+	var sawDone bool
+	err := newGiteeForChatTest(srv.URL).ChatStreamlyWithSender(
+		t.Context(),
+		"gitee-model",
+		[]Message{{Role: "user", Content: "x"}},
+		&APIConfig{ApiKey: &apiKey}, nil, nil,
+		func(content *string, _ *string) error {
+			sawDone = content != nil && *content == "[DONE]"
+			return nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("stream: %v", err)
+	}
+	if !sawDone {
+		t.Fatal("expected [DONE] sentinel")
+	}
 }
 
 func deepSeekAliasModelsForTest(t *testing.T) map[string]Model {
@@ -75,6 +290,8 @@ func deepSeekAliasModelsForTest(t *testing.T) map[string]Model {
 }
 
 func TestGiteeListModelsMapsAllDeepSeekAliasesToModelMetadata(t *testing.T) {
+	withSSRFBypass(t)
+	ctx := t.Context()
 	initProviderManagerWithGiteeForTest(t)
 	aliasModels := deepSeekAliasModelsForTest(t)
 	aliases := make([]string, 0, len(aliasModels))
@@ -96,12 +313,12 @@ func TestGiteeListModelsMapsAllDeepSeekAliasesToModelMetadata(t *testing.T) {
 
 		resp := ModelList{
 			Object: "list",
-			Models: make([]DSModel, 0, len(aliases)+1),
+			Models: make([]ModelListItem, 0, len(aliases)+1),
 		}
 		for _, alias := range aliases {
-			resp.Models = append(resp.Models, DSModel{ID: alias})
+			resp.Models = append(resp.Models, ModelListItem{ID: alias})
 		}
-		resp.Models = append(resp.Models, DSModel{ID: "unknown-model"})
+		resp.Models = append(resp.Models, ModelListItem{ID: "unknown-model"})
 
 		w.Header().Set("Content-Type", "application/json")
 		if err := json.NewEncoder(w).Encode(resp); err != nil {
@@ -110,7 +327,7 @@ func TestGiteeListModelsMapsAllDeepSeekAliasesToModelMetadata(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	models, err := newGiteeForListModelsTest(srv.URL).ListModels(&APIConfig{})
+	models, err := newGiteeForListModelsTest(srv.URL).ListModels(ctx, &APIConfig{})
 	if err != nil {
 		t.Fatalf("ListModels: %v", err)
 	}
@@ -124,14 +341,15 @@ func TestGiteeListModelsMapsAllDeepSeekAliasesToModelMetadata(t *testing.T) {
 		if model.Name != alias {
 			t.Fatalf("models[%d].Name=%q, want %q", i, model.Name, alias)
 		}
-		if (model.MaxTokens == nil) != (expected.MaxTokens == nil) {
-			t.Fatalf("models[%d] alias %q MaxTokens nil=%t, want nil=%t", i, alias, model.MaxTokens == nil, expected.MaxTokens == nil)
+		if (model.MaxOutput == nil) != (expected.MaxOutput == nil) {
+			t.Fatalf("models[%d] alias %q MaxOutput nil=%t, want nil=%t", i, alias, model.MaxOutput == nil, expected.MaxOutput == nil)
 		}
-		if model.MaxTokens != nil && expected.MaxTokens != nil && *model.MaxTokens != *expected.MaxTokens {
-			t.Fatalf("models[%d] alias %q MaxTokens=%d, want %d", i, alias, *model.MaxTokens, *expected.MaxTokens)
+		if model.MaxOutput != nil && expected.MaxOutput != nil && *model.MaxOutput != *expected.MaxOutput {
+			t.Fatalf("models[%d] alias %q MaxOutput=%d, want %d", i, alias, *model.MaxOutput, *expected.MaxOutput)
 		}
-		if strings.Join(model.ModelTypes, ",") != strings.Join(expected.ModelTypes, ",") {
-			t.Fatalf("models[%d] alias %q ModelTypes=%v, want %v", i, alias, model.ModelTypes, expected.ModelTypes)
+		expectedModelTypes := normalizeModelTypes(expected.ModelTypes)
+		if strings.Join(model.ModelTypes, ",") != strings.Join(expectedModelTypes, ",") {
+			t.Fatalf("models[%d] alias %q ModelTypes=%v, want %v", i, alias, model.ModelTypes, expectedModelTypes)
 		}
 		if (model.Thinking == nil) != (expected.Thinking == nil) {
 			t.Fatalf("models[%d] alias %q Thinking nil=%t, want nil=%t", i, alias, model.Thinking == nil, expected.Thinking == nil)
@@ -142,15 +360,19 @@ func TestGiteeListModelsMapsAllDeepSeekAliasesToModelMetadata(t *testing.T) {
 	if unknown.Name != "unknown-model" {
 		t.Fatalf("unknown.Name=%q, want unknown-model", unknown.Name)
 	}
-	if unknown.MaxTokens != nil {
-		t.Fatalf("unknown.MaxTokens=%v, want nil", *unknown.MaxTokens)
+	if unknown.MaxOutput != nil {
+		t.Fatalf("unknown.MaxOutput=%v, want nil", *unknown.MaxOutput)
 	}
-	if len(unknown.ModelTypes) != 0 {
-		t.Fatalf("unknown.ModelTypes=%v, want empty", unknown.ModelTypes)
+	// Catalog misses fall back to name-based inference, which defaults to
+	// chat — remote entries must never surface type-less.
+	if len(unknown.ModelTypes) != 1 || unknown.ModelTypes[0] != "chat" {
+		t.Fatalf("unknown.ModelTypes=%v, want [chat]", unknown.ModelTypes)
 	}
 }
 
-func TestGiteeListModelsKeepsOwnedBySuffixAfterAliasMetadataLookup(t *testing.T) {
+func TestGiteeListModelsKeepsModelNameAfterAliasMetadataLookup(t *testing.T) {
+	withSSRFBypass(t)
+	ctx := t.Context()
 	initProviderManagerWithGiteeForTest(t)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -158,7 +380,7 @@ func TestGiteeListModelsKeepsOwnedBySuffixAfterAliasMetadataLookup(t *testing.T)
 	}))
 	defer srv.Close()
 
-	models, err := newGiteeForListModelsTest(srv.URL).ListModels(&APIConfig{})
+	models, err := newGiteeForListModelsTest(srv.URL).ListModels(ctx, &APIConfig{})
 	if err != nil {
 		t.Fatalf("ListModels: %v", err)
 	}
@@ -166,11 +388,11 @@ func TestGiteeListModelsKeepsOwnedBySuffixAfterAliasMetadataLookup(t *testing.T)
 		t.Fatalf("len(models)=%d, want 1", len(models))
 	}
 	model := models[0]
-	if model.Name != "deepseek/deepseek-v4-pro@gitee" {
-		t.Fatalf("Name=%q, want deepseek/deepseek-v4-pro@gitee", model.Name)
+	if model.Name != "deepseek/deepseek-v4-pro" {
+		t.Fatalf("Name=%q, want deepseek/deepseek-v4-pro", model.Name)
 	}
-	if model.MaxTokens == nil || *model.MaxTokens != 1048576 {
-		t.Fatalf("MaxTokens=%v, want 1048576", model.MaxTokens)
+	if model.MaxOutput == nil || *model.MaxOutput != 393216 {
+		t.Fatalf("MaxOutput=%v, want 393216", model.MaxOutput)
 	}
 	if len(model.ModelTypes) != 1 || model.ModelTypes[0] != "chat" {
 		t.Fatalf("ModelTypes=%v, want [chat]", model.ModelTypes)
@@ -181,22 +403,24 @@ func TestGiteeListModelsKeepsOwnedBySuffixAfterAliasMetadataLookup(t *testing.T)
 }
 
 func TestGiteeListModelsIntegration(t *testing.T) {
-	if os.Getenv("GITEE_LIST_MODELS_INTEGRATION") != "1" {
+	withSSRFBypass(t)
+	ctx := t.Context()
+	if common.GetEnv(common.EnvGiteeListModelsIntegration) != "1" {
 		t.Skip("set GITEE_LIST_MODELS_INTEGRATION=1 to call the real Gitee models endpoint")
 	}
 
 	initProviderManagerWithGiteeForTest(t)
 
-	baseURL := os.Getenv("GITEE_BASE_URL")
+	baseURL := common.GetEnv(common.EnvGiteeBaseUrl)
 	if baseURL == "" {
 		baseURL = "https://api.moark.ai/v1"
 	}
 	apiConfig := &APIConfig{}
-	if apiKey := os.Getenv("GITEE_API_KEY"); apiKey != "" {
+	if apiKey := common.GetEnv(common.EnvGiteeAPIKey); apiKey != "" {
 		apiConfig.ApiKey = &apiKey
 	}
 
-	models, err := newGiteeForListModelsTest(baseURL).ListModels(apiConfig)
+	models, err := newGiteeForListModelsTest(baseURL).ListModels(ctx, apiConfig)
 	if err != nil {
 		t.Fatalf("real Gitee ListModels: %v", err)
 	}

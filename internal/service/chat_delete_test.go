@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -9,6 +10,7 @@ import (
 
 	"ragflow/internal/dao"
 	"ragflow/internal/entity"
+	"ragflow/internal/permission"
 )
 
 func setupChatDeleteServiceTestDB(t *testing.T) *gorm.DB {
@@ -21,7 +23,7 @@ func setupChatDeleteServiceTestDB(t *testing.T) *gorm.DB {
 		t.Fatalf("failed to open sqlite: %v", err)
 	}
 
-	if err := db.AutoMigrate(&entity.Chat{}); err != nil {
+	if err := db.AutoMigrate(&entity.Chat{}, &entity.UserTenant{}); err != nil {
 		t.Fatalf("failed to migrate test schema: %v", err)
 	}
 
@@ -60,12 +62,13 @@ func TestChatServiceDeleteChatRejectsNonOwner(t *testing.T) {
 	createChatDeleteServiceTestChat(t, db, "chat-1", "tenant-1")
 
 	svc := NewChatService()
-	err := svc.DeleteChat("user-1", "chat-1")
-	if err == nil || err.Error() != "no authorization" {
-		t.Fatalf("expected no authorization, got %v", err)
+	ctx := serviceTestContext(t, "user-1", "tenant-1")
+	err := svc.DeleteChat(ctx, "chat-1")
+	if !errors.Is(err, permission.ErrPermissionDenied) {
+		t.Fatalf("expected permission denied, got %v", err)
 	}
 
-	chat, getErr := svc.chatDAO.GetByID("chat-1")
+	chat, getErr := svc.chatDAO.GetByID(ctx, dao.DB, "chat-1")
 	if getErr != nil {
 		t.Fatalf("failed to fetch chat: %v", getErr)
 	}
@@ -81,7 +84,8 @@ func TestChatServiceBulkDeleteChatsDeleteAllOnlyDeletesOwnedChats(t *testing.T) 
 	createChatDeleteServiceTestChat(t, db, "chat-3", "tenant-2")
 
 	svc := NewChatService()
-	result, err := svc.BulkDeleteChats("user-1", &BulkDeleteChatsRequest{DeleteAll: true})
+	ctx := serviceTestContext(t, "user-1", "user-1")
+	result, err := svc.BulkDeleteChats(ctx, &BulkDeleteChatsRequest{DeleteAll: true})
 	if err != nil {
 		t.Fatalf("BulkDeleteChats failed: %v", err)
 	}
@@ -90,7 +94,7 @@ func TestChatServiceBulkDeleteChatsDeleteAllOnlyDeletesOwnedChats(t *testing.T) 
 		t.Fatalf("expected success_count 2, got %+v", result["success_count"])
 	}
 
-	owned1, err := svc.chatDAO.GetByID("chat-1")
+	owned1, err := svc.chatDAO.GetByID(ctx, dao.DB, "chat-1")
 	if err != nil {
 		t.Fatalf("failed to fetch chat-1: %v", err)
 	}
@@ -98,7 +102,7 @@ func TestChatServiceBulkDeleteChatsDeleteAllOnlyDeletesOwnedChats(t *testing.T) 
 		t.Fatalf("expected chat-1 invalid, got %+v", owned1.Status)
 	}
 
-	owned2, err := svc.chatDAO.GetByID("chat-2")
+	owned2, err := svc.chatDAO.GetByID(ctx, dao.DB, "chat-2")
 	if err != nil {
 		t.Fatalf("failed to fetch chat-2: %v", err)
 	}
@@ -106,7 +110,7 @@ func TestChatServiceBulkDeleteChatsDeleteAllOnlyDeletesOwnedChats(t *testing.T) 
 		t.Fatalf("expected chat-2 invalid, got %+v", owned2.Status)
 	}
 
-	other, err := svc.chatDAO.GetByID("chat-3")
+	other, err := svc.chatDAO.GetByID(ctx, dao.DB, "chat-3")
 	if err != nil {
 		t.Fatalf("failed to fetch chat-3: %v", err)
 	}
@@ -121,7 +125,8 @@ func TestChatServiceBulkDeleteChatsReturnsPartialSuccessErrors(t *testing.T) {
 	createChatDeleteServiceTestChat(t, db, "chat-2", "tenant-2")
 
 	svc := NewChatService()
-	result, err := svc.BulkDeleteChats("user-1", &BulkDeleteChatsRequest{
+	ctx := serviceTestContext(t, "user-1", "user-1")
+	result, err := svc.BulkDeleteChats(ctx, &BulkDeleteChatsRequest{
 		IDs: []string{"chat-1", "chat-2", "chat-1"},
 	})
 	if err != nil {

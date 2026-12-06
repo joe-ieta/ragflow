@@ -10,7 +10,7 @@
 | `origin/agentic-rag` | 项目 fork `joe-ieta/ragflow` 的默认分支，新克隆默认检出此分支，项目 PR 以此为目标 |
 | `origin/main` | 项目 fork 的历史分支，保留迁移前的提交记录 |
 
-最初的分支基线对应本项目 0.26.3 版本线。官方 `main` 可能跨越多个版本，先将官方跟踪更新至目标提交，再由项目单独决定升级窗口。
+当前开发基线采用官方稳定标签 [`v1.0.0`](https://github.com/infiniflow/ragflow/releases/tag/v1.0.0)，提交 `db1cd5929a7885a3074547791f5ecc4d2f891739`。本地 `main` 继续追踪官方 `upstream/main`。产品开发从 `agentic-rag` 开始，使用已集成的发布版本。
 
 ```powershell
 git fetch --no-tags upstream main
@@ -50,6 +50,8 @@ pwsh -NoProfile -File tools/agentic-rag/check.ps1
 
 检查覆盖 Git 差异格式、PowerShell 脚本语法、预核样例的 JSON Schema 校验和基线 Compose 配置解析。仅检查文档和契约时，可传 `-SkipCompose`。
 
-推送到 `agentic-rag` 或提交以它为目标的 PR 时，[`scaffold` 作业](../../.github/workflows/agentic-rag-check.yml)先以只读模式运行 Lefthook pre-commit，再运行上述项目检查。推送检查整个推送范围内的改动文件。PR 检查合并结果相对于目标分支的改动文件。Lefthook 跳过已删除文件，并禁用自动修复和暂存。
+推送到 `agentic-rag` 或提交以它为目标的 PR 时，[`scaffold` 作业](../../.github/workflows/agentic-rag-check.yml)先以只读模式运行 Lefthook `pre-commit` 和上游 `web-checks`，再运行上述项目检查。推送检查整个推送范围内的改动文件。PR 检查合并结果相对于目标分支的改动文件。Lefthook 跳过已删除文件，并禁用自动修复和暂存。
 
-运行应用级测试时，按仓库根目录 [AGENTS.md](../../AGENTS.md) 安装 Python 3.13、uv 和前端依赖。涉及运行时的变更再按影响范围运行后端、前端或容器检查。真实付款流程接入前，用合成数据与历史样本覆盖缺签署件、版本冲突、部分验收、重复计付、来源超时和越权拒绝。
+当推送或 PR 首次引入固定的官方发布提交时，Lefthook 进一步核对改动文件与该提交的差异，检查本项目实际修改的文件，保留与官方版本一致的源码和测试样本。基线已包含该发布提交后，恢复检查完整的事件差异。
+
+运行应用级测试时，按 [官方源码启动指南](../develop/launch_ragflow_from_source.md) 准备 Go 1.27、Linux 原生库和运行资源，按 [AGENTS.md](../../AGENTS.md) 执行 Go 或前端验证。新业务实现以 Go API 和 Agent 运行时为接入点。先复核检索范围、证据字段和权限，再用合成数据与历史样本覆盖缺签署件、版本冲突、部分验收、重复计付、来源超时和越权拒绝。旧部署的数据升级步骤见 [v0 到 v1 迁移指南](../administrator/upgrade_and_migration/upgrade_from_v0_to_v1.md)。

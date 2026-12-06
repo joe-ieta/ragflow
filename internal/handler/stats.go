@@ -18,7 +18,6 @@ package handler
 
 import (
 	"errors"
-	"net/http"
 	"time"
 
 	"ragflow/internal/common"
@@ -27,14 +26,19 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// GetStats returns API conversation statistics for the current user's tenant.
-func (h *SystemHandler) GetStats(c *gin.Context) {
-	user, errorCode, errorMessage := GetUser(c)
-	if errorCode != common.CodeSuccess {
-		jsonError(c, errorCode, errorMessage)
-		return
-	}
+type StatsHandler struct {
+	statsService *service.StatsService
+}
 
+// NewStatsHandler create stats handler
+func NewStatsHandler(statsService *service.StatsService) *StatsHandler {
+	return &StatsHandler{
+		statsService: statsService,
+	}
+}
+
+// GetChatStats returns API conversation statistics for the current user's tenant.
+func (h *StatsHandler) GetChatStats(c *gin.Context) {
 	now := time.Now()
 	fromDate := c.DefaultQuery("from_date", now.AddDate(0, 0, -7).Format("2006-01-02 00:00:00"))
 	toDate := c.DefaultQuery("to_date", now.Format("2006-01-02 15:04:05"))
@@ -47,23 +51,18 @@ func (h *SystemHandler) GetStats(c *gin.Context) {
 		agentSource := "agent"
 		source = &agentSource
 	}
+	ctx := c.Request.Context()
 
-	stats, err := h.systemService.GetStats(user.ID, fromDate, toDate, source)
+	// Get stats
+	stats, err := h.statsService.GetChatStats(ctx, fromDate, toDate, source)
 	if err != nil {
 		code := common.CodeExceptionError
 		if errors.Is(err, service.ErrTenantNotFound) {
 			code = common.CodeDataError
 		}
-		c.JSON(http.StatusOK, gin.H{
-			"code":    code,
-			"message": err.Error(),
-		})
+		common.RespondError(c, code, err.Error())
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"code":    common.CodeSuccess,
-		"message": "success",
-		"data":    stats,
-	})
+	common.RespondSuccess(c, stats, "success")
 }

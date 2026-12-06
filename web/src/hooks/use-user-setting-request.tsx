@@ -1,4 +1,21 @@
+/*
+ *  Copyright 2026 The InfiniFlow Authors. All Rights Reserved.
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ */
+
 import message from '@/components/ui/message';
+import { TenantRole } from '@/ee/constants/team';
 import { ResponseGetType } from '@/interfaces/database/base';
 import { IToken } from '@/interfaces/database/chat';
 import { ITenantInfo } from '@/interfaces/database/dataset';
@@ -10,6 +27,7 @@ import {
 } from '@/interfaces/database/user-setting';
 import { ISetLangfuseConfigRequestBody } from '@/interfaces/request/system';
 import { DEFAULT_LANGUAGE_CODE, supportedLanguages } from '@/locales/config';
+import kbService from '@/services/knowledge-service';
 import userService, {
   addTenantUser,
   agreeTenant,
@@ -20,8 +38,7 @@ import userService, {
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-
-import { useWarnEmptyModel } from './use-warn-empty-model';
+import { useFetchDefaultModelDictionary } from './use-llm-request';
 
 export const enum UserSettingApiAction {
   UserInfo = 'userInfo',
@@ -38,6 +55,7 @@ export const enum UserSettingApiAction {
   AgreeTenant = 'agreeTenant',
   SetLangfuseConfig = 'setLangfuseConfig',
   DeleteLangfuseConfig = 'deleteLangfuseConfig',
+  ListPipelines = 'listPipelines',
   FetchLangfuseConfig = 'fetchLangfuseConfig',
 }
 
@@ -66,41 +84,50 @@ export const useFetchUserInfo = (): ResponseGetType<IUserInfo> => {
   return { data, loading };
 };
 
-// Stop using this interface to retrieve the default model; instead, directly call `useFetchDefaultModelDictionary`.
-export const useFetchTenantInfo = (
-  showEmptyModelWarn = false,
+/**
+ * @param enabled Set to `false` where the tenant endpoint is not part of the
+ *   page's contract (e.g. the admin gateway, which serves every tenant and
+ *   has no `/users/me/models`). Defaults to `true`, so existing callers are
+ *   unchanged.
+ */
+export const useFetchTenantData = (
+  enabled: boolean = true,
 ): ResponseGetType<ITenantInfo> => {
   const { data, isFetching: loading } = useQuery({
-    queryKey: [UserSettingApiAction.TenantInfo, showEmptyModelWarn],
+    queryKey: [UserSettingApiAction.TenantInfo],
     initialData: {},
     gcTime: 0,
+    enabled,
     queryFn: async () => {
       const { data: res } = await userService.getTenantInfo();
       if (res.code === 0) {
-        // llm_id is chat_id
-        // asr_id is speech2txt
-        const { data } = res;
-        data.chat_id = data.llm_id;
-        data.speech2text_id = data.asr_id;
-
-        return data;
+        return res.data ?? {};
       }
 
-      return res;
+      return res ?? {};
     },
   });
-
-  useWarnEmptyModel(showEmptyModelWarn, data?.embd_id, data?.llm_id, loading);
-
   return { data, loading };
 };
+
+export const useFetchTenantInfo = useFetchTenantData;
 
 export const useSelectParserList = (): Array<{
   value: string;
   label: string;
 }> => {
-  const { data: tenantInfo } = useFetchTenantInfo(true);
   const { t } = useTranslation();
+
+  // Fetch the pipeline catalog dynamically.
+  const { data: pipelineListData } = useQuery({
+    queryKey: [UserSettingApiAction.ListPipelines],
+    queryFn: async () => {
+      const { data } = await kbService.listPipelines();
+      return data;
+    },
+    staleTime: Infinity,
+  });
+  useFetchDefaultModelDictionary(true);
 
   const defaultParsers = useMemo(
     () => [
@@ -135,18 +162,30 @@ export const useSelectParserList = (): Array<{
   );
 
   const parserList = useMemo(() => {
-    const parserArray: Array<string> = tenantInfo?.parser_ids?.split(',') ?? [];
-    const filteredArray = parserArray.filter((x) => x.trim() !== '');
-
-    if (filteredArray.length === 0) {
-      return defaultParsers;
+    // Prefer the dynamic pipeline catalog from the API.
+    // GET /api/v1/pipelines?type=builtin responds with
+    // { code, data: { canvas: [{ id, title, description, filename }], total } }.
+    const pipelineList: Array<{
+      id: string;
+      title: string;
+      description?: string;
+      filename?: string;
+    }> = pipelineListData?.data?.canvas ?? [];
+    if (pipelineList.length > 0) {
+      const labelFromAPI = (parserId: string, title: string) => {
+        const key = `knowledgeConfiguration.parserLabel.${parserId}`;
+        const translated = t(key);
+        return translated !== key ? translated : title;
+      };
+      return pipelineList.map((item) => ({
+        value: item.id,
+        label: labelFromAPI(item.id, item.title),
+      }));
     }
 
-    return filteredArray.map((x) => {
-      const arr = x.split(':');
-      return { value: arr[0], label: arr[1] };
-    });
-  }, [tenantInfo, defaultParsers]);
+    // Fallback: the hardcoded default parsers.
+    return defaultParsers;
+  }, [defaultParsers, pipelineListData, t]);
 
   return parserList;
 };
@@ -186,7 +225,7 @@ export const useFetchSystemVersion = () => {
       setLoading(true);
       const { data } = await userService.getSystemVersion();
       if (data.code === 0) {
-        setVersion(data.data);
+        setVersion(data.data.version);
         setLoading(false);
       }
     } catch (error) {
@@ -252,7 +291,7 @@ export const useRemoveSystemToken = () => {
           queryKey: [UserSettingApiAction.FetchSystemTokenList],
         });
       }
-      return data?.data ?? [];
+      return data?.code;
     },
   });
 
@@ -282,9 +321,10 @@ export const useCreateSystemToken = () => {
   return { data, loading, createToken: mutateAsync };
 };
 
-export const useListTenantUser = () => {
-  const { data: tenantInfo } = useFetchTenantInfo();
-  const tenantId = tenantInfo.tenant_id;
+export const useListTenantUser = (
+  tenantId: string,
+  excludePendingInvitations = false,
+) => {
   const {
     data,
     isFetching: loading,
@@ -294,6 +334,10 @@ export const useListTenantUser = () => {
     initialData: [],
     gcTime: 0,
     enabled: !!tenantId,
+    select: (data) =>
+      excludePendingInvitations
+        ? data.filter((x) => x.role !== TenantRole.Invite)
+        : data,
     queryFn: async () => {
       const { data } = await listTenantUser(tenantId);
 
@@ -351,6 +395,8 @@ export const useDeleteTenantUser = () => {
       });
       if (data.code === 0) {
         message.success(t('message.deleted'));
+        // Refresh the member table; the tenant list also changes when the
+        // deleted user is the current user quitting a team.
         queryClient.invalidateQueries({
           queryKey: [UserSettingApiAction.ListTenantUser],
         });
@@ -358,7 +404,7 @@ export const useDeleteTenantUser = () => {
           queryKey: [UserSettingApiAction.ListTenant],
         });
       }
-      return data?.data ?? [];
+      return data?.code;
     },
   });
 
@@ -380,7 +426,7 @@ export const useListTenant = () => {
     queryFn: async () => {
       const { data } = await listTenant();
 
-      return data?.data ?? [];
+      return Array.isArray(data?.data) ? data.data : [];
     },
   });
 
@@ -405,7 +451,7 @@ export const useAgreeTenant = () => {
           queryKey: [UserSettingApiAction.ListTenant],
         });
       }
-      return data?.data ?? [];
+      return data?.code;
     },
   });
 

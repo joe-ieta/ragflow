@@ -17,26 +17,38 @@
 package service
 
 import (
+	"context"
+
+	"ragflow/internal/common"
 	"ragflow/internal/dao"
 	"ragflow/internal/entity"
-	"ragflow/internal/utility"
+	"ragflow/internal/permission"
+	"ragflow/internal/service/billing"
+	"time"
 )
 
 // APIKeyResponse key response
 type APIKeyResponse struct {
-	TenantID   string  `json:"tenant_id"`
-	Token      string  `json:"token"`
-	DialogID   *string `json:"dialog_id,omitempty"`
-	Source     *string `json:"source,omitempty"`
-	Beta       *string `json:"beta,omitempty"`
-	CreateTime *int64  `json:"create_time,omitempty"`
-	UpdateTime *int64  `json:"update_time,omitempty"`
+	UserID     string     `json:"user_id"`
+	TenantID   string     `json:"tenant_id"`
+	Token      string     `json:"token"`
+	DialogID   *string    `json:"dialog_id,omitempty"`
+	Source     *string    `json:"source,omitempty"`
+	Beta       *string    `json:"beta,omitempty"`
+	CreateTime *int64     `json:"create_time,omitempty"`
+	CreateDate *time.Time `json:"create_date,omitempty"`
+	UpdateTime *int64     `json:"update_time,omitempty"`
+	UpdateDate *time.Time `json:"update_date,omitempty"`
 }
 
 // ListAPIKeys list all API keys for a tenant
-func (s *SystemService) ListAPIKeys(tenantID string) ([]*APIKeyResponse, error) {
+func (s *SystemService) ListAPIKeys(ctx context.Context) ([]*APIKeyResponse, error) {
+	tenantID, err := requireCurrentTenantID(ctx)
+	if err != nil {
+		return nil, err
+	}
 	APITokenDAO := dao.NewAPITokenDAO()
-	keys, err := APITokenDAO.GetByTenantID(tenantID)
+	keys, err := APITokenDAO.GetByTenantID(ctx, dao.DB, tenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -45,8 +57,8 @@ func (s *SystemService) ListAPIKeys(tenantID string) ([]*APIKeyResponse, error) 
 	for i, key := range keys {
 		beta := key.Beta
 		if beta == nil || *beta == "" {
-			generatedBeta := utility.GenerateBetaAPIToken(utility.GenerateAPIToken())
-			if err = dao.DB.Model(&entity.APIToken{}).
+			generatedBeta := common.GenerateBetaAPIToken()
+			if err = dao.DB.WithContext(ctx).Model(&entity.APIToken{}).
 				Where("tenant_id = ? AND token = ?", tenantID, key.Token).
 				Updates(map[string]interface{}{
 					"beta": generatedBeta,
@@ -58,13 +70,16 @@ func (s *SystemService) ListAPIKeys(tenantID string) ([]*APIKeyResponse, error) 
 		}
 
 		responses[i] = &APIKeyResponse{
+			UserID:     apiTokenUserID(key.UserID),
 			TenantID:   key.TenantID,
 			Token:      key.Token,
 			DialogID:   key.DialogID,
 			Source:     key.Source,
 			Beta:       beta,
 			CreateTime: key.CreateTime,
+			CreateDate: key.CreateDate,
 			UpdateTime: key.UpdateTime,
+			UpdateDate: key.UpdateDate,
 		}
 	}
 
@@ -77,38 +92,66 @@ type CreateAPIKeyRequest struct {
 }
 
 // CreateAPIKey creates a new API key for a tenant
-func (s *SystemService) CreateAPIKey(tenantID string, req *CreateAPIKeyRequest) (*APIKeyResponse, error) {
+func (s *SystemService) CreateAPIKey(ctx context.Context, req *CreateAPIKeyRequest) (*APIKeyResponse, error) {
+	userID := permission.UserIDFromContext(ctx)
+	tenantID, err := requireCurrentTenantID(ctx)
+	if err != nil {
+		return nil, err
+	}
 	APITokenDAO := dao.NewAPITokenDAO()
 
 	// Generate key and beta values
 	// key: "ragflow-" + secrets.token_urlsafe(32)
-	APIToken := utility.GenerateAPIToken()
+	APIToken := common.GenerateAPIToken()
 	// beta: generate_confirmation_token().replace("ragflow-", "")[:32]
-	betaAPIKey := utility.GenerateBetaAPIToken(utility.GenerateAPIToken())
+	betaAPIKey := common.GenerateBetaAPIToken()
 
 	APIKeyData := &entity.APIToken{
 		TenantID: tenantID,
+		UserID:   &userID,
 		Token:    APIToken,
 		Beta:     &betaAPIKey,
 	}
 
-	if err := APITokenDAO.Create(APIKeyData); err != nil {
+	if err := APITokenDAO.Create(ctx, dao.DB, APIKeyData); err != nil {
 		return nil, err
+	}
+	if billingService := billing.Get(); billingService != nil && billingService.Enabled() {
+		billingService.SyncAPITokenAccess(ctx, tenantID, APIToken, betaAPIKey)
 	}
 
 	return &APIKeyResponse{
+		UserID:     userID,
 		TenantID:   APIKeyData.TenantID,
 		Token:      APIKeyData.Token,
 		DialogID:   APIKeyData.DialogID,
 		Source:     APIKeyData.Source,
 		Beta:       APIKeyData.Beta,
 		CreateTime: APIKeyData.CreateTime,
+		CreateDate: APIKeyData.CreateDate,
 		UpdateTime: APIKeyData.UpdateTime,
+		UpdateDate: APIKeyData.UpdateDate,
 	}, nil
 }
 
-func (s *SystemService) DeleteAPIKey(tenantID, key string) error {
+func apiTokenUserID(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return *value
+}
+
+func (s *SystemService) DeleteAPIKey(ctx context.Context, key string) error {
+	tenantID, err := requireCurrentTenantID(ctx)
+	if err != nil {
+		return err
+	}
 	APITokenDAO := dao.NewAPITokenDAO()
-	_, err := APITokenDAO.DeleteByTenantIDAndToken(tenantID, key)
+	_, err = APITokenDAO.DeleteByTenantIDAndToken(ctx, dao.DB, tenantID, key)
+	if err == nil {
+		if billingService := billing.Get(); billingService != nil && billingService.Enabled() {
+			billingService.DeleteRateLimitKeys(ctx, key)
+		}
+	}
 	return err
 }

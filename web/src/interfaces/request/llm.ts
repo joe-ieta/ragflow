@@ -47,7 +47,7 @@ export interface IDeleteProviderInstanceRequestBody {
 
 export interface IShowProviderInstanceRequestParams {
   provider_name: string;
-  instance_name: string;
+  id: string;
 }
 
 export interface IAddInstanceModelRequestBody {
@@ -64,6 +64,7 @@ export interface IEditInstanceModelRequestBody {
 
 export interface IListAllModelsRequestParams {
   type?: string;
+  tenant_id?: string;
 }
 
 export interface IUpdateModelStatusRequestBody {
@@ -73,12 +74,51 @@ export interface IUpdateModelStatusRequestBody {
   status: 'active' | 'inactive';
 }
 
-export interface ISetDefaultModelRequestBody {
-  model_provider: string;
-  model_instance: string;
-  model_type: string;
+/**
+ * Body shape for PATCH `/providers/{name}/instances/{name}/models/{model_name}`.
+ * All fields are optional; only the supplied keys are updated server-side.
+ */
+export interface IPatchInstanceModelRequestBody {
+  provider_name: string;
+  instance_name: string;
   model_name: string;
+  status?: 'active' | 'inactive';
+  max_tokens?: number;
+  model_type?: string[];
+  extra?: Record<string, any>;
 }
+
+export interface IDeleteInstanceModelsRequestBody {
+  provider_name: string;
+  instance_name: string;
+  model_name: string[];
+}
+
+export interface IUpdateProviderInstanceRequestBody {
+  provider_name: string;
+  instance_name: string;
+  id: string;
+  /** Plain API key or a provider credential/configuration object. Blank
+   * credential values keep the saved value; use clear_api_key to remove it. */
+  api_key?: string | Record<string, any>;
+  clear_api_key?: boolean;
+  base_url?: string;
+  region?: string;
+  model_info?: IModelInfo[];
+  verify?: boolean;
+}
+
+export type ISetDefaultModelRequestBody =
+  | {
+      model_type: string;
+      model_id: string;
+    }
+  | {
+      model_type: string;
+      model_provider: string;
+      model_instance: string;
+      model_name: string;
+    };
 
 /**
  * Item shape returned by the list-provider-models endpoint.
@@ -89,6 +129,13 @@ export interface IProviderModelItem {
   max_tokens: number;
   model_types: string[];
   features: string[] | null;
+  /**
+   * Per-model extra config forwarded through `model_info[].extra`
+   * (e.g. SoMark's element-format / feature-config fields).
+   * Catalog models typically omit this; it is populated by the
+   * edit dialog and the `useModelsDerived` echo path.
+   */
+  extra?: Record<string, any>;
 }
 
 /**
@@ -98,8 +145,20 @@ export interface IProviderModelItem {
  */
 export interface IListProviderModelsRequestBody {
   provider_name: string;
-  api_key: string;
+  api_key?: string | object;
   base_url?: string;
   region?: string;
   model_info?: IModelInfo[];
+  use_saved_credentials?: boolean;
+  api_key_config?: Record<string, unknown>;
+  /**
+   * Identifies the saved instance whose credentials should be used while the
+   * server applies the current form's non-secret configuration and endpoint.
+   */
+  instance_name?: string;
+  /**
+   * Returns failures to the caller instead of raising the global notification,
+   * so they can be explained next to the form.
+   */
+  skipGlobalErrorNotification?: boolean;
 }

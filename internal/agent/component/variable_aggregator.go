@@ -30,8 +30,11 @@ package component
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"ragflow/internal/agent/runtime"
+
+	"gorm.io/gorm"
 )
 
 const componentNameVariableAggregator = "VariableAggregator"
@@ -40,12 +43,13 @@ const componentNameVariableAggregator = "VariableAggregator"
 // It mirrors the Python VariableAggregatorParam surface.
 type variableAggregatorParam struct {
 	// Groups is a list of {group_name, variables} dicts. Each
-	// group.variables entry is itself a {value: <ref-string>} dict.
+	// group.variables entry may be a plain ref string or a
+	// {value: <ref-string>} dict.
 	Groups []map[string]any `json:"groups"`
 }
 
 // Update copies a fresh param map into the receiver. Mirrors the Python
-// ComponentParamBase contract.
+// ComponentParamBase
 //
 // `groups` may arrive as either []any (engine-decoded from JSON) or
 // []map[string]any (test/direct construction); both shapes are accepted
@@ -75,7 +79,7 @@ func (p *variableAggregatorParam) Update(conf map[string]any) error {
 	out := make([]map[string]any, 0, len(groupsList))
 	for i, raw := range groupsList {
 		g, ok := raw.(map[string]any)
-		if !ok {
+		if !ok || g == nil {
 			return &ParamError{Field: fmt.Sprintf("groups[%d]", i), Reason: "must be a map"}
 		}
 		out = append(out, g)
@@ -86,26 +90,7 @@ func (p *variableAggregatorParam) Update(conf map[string]any) error {
 
 // Check performs shallow validation. Mirrors VariableAggregatorParam.check.
 func (p *variableAggregatorParam) Check() error {
-	if len(p.Groups) == 0 {
-		return &ParamError{Field: "groups", Reason: "must not be empty"}
-	}
-	for i, g := range p.Groups {
-		name, _ := g["group_name"].(string)
-		if name == "" {
-			return &ParamError{Field: fmt.Sprintf("groups[%d].group_name", i), Reason: "must not be empty"}
-		}
-		vars, ok := g["variables"]
-		if !ok {
-			return &ParamError{Field: fmt.Sprintf("groups[%d].variables", i), Reason: "must be a list"}
-		}
-		switch vars.(type) {
-		case []any, []map[string]any:
-			// accept both shapes
-		default:
-			return &ParamError{Field: fmt.Sprintf("groups[%d].variables", i), Reason: "must be a list"}
-		}
-	}
-	return nil
+	return validateVariableAggregatorGroups(componentNameVariableAggregator, p.AsDict(), false)
 }
 
 // AsDict returns the params as a plain map.
@@ -133,7 +118,7 @@ func NewVariableAggregatorComponent(params map[string]any) (Component, error) {
 		return nil, fmt.Errorf("VariableAggregator: param update: %w", err)
 	}
 	if err := p.Check(); err != nil {
-		return nil, fmt.Errorf("VariableAggregator: param check: %w", err)
+		return nil, runtime.NewUserFacingError(err.Error())
 	}
 	return &VariableAggregatorComponent{
 		name:  componentNameVariableAggregator,
@@ -158,8 +143,8 @@ func (v *VariableAggregatorComponent) Name() string { return v.name }
 // contract: the engine is allowed to pass the resolved variable list
 // per-invocation. When inputs["variables"] is absent the static param
 // config is used unchanged.
-func (v *VariableAggregatorComponent) Invoke(ctx context.Context, inputs map[string]any) (map[string]any, error) {
-	state, _, err := runtime.GetStateFromContext[*runtime.CanvasState](ctx)
+func (v *VariableAggregatorComponent) Invoke(ctx context.Context, db *gorm.DB, inputs map[string]any) (map[string]any, error) {
+	state, err := runtime.GetStateFromContext(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("VariableAggregator: %w", err)
 	}
@@ -210,11 +195,7 @@ func (v *VariableAggregatorComponent) Invoke(ctx context.Context, inputs map[str
 		}
 		selectors, _ := g["variables"].([]any)
 		for _, raw := range selectors {
-			sel, ok := raw.(map[string]any)
-			if !ok {
-				continue
-			}
-			ref, _ := sel["value"].(string)
+			ref := normalizeSelectorRef(raw)
 			if ref == "" {
 				continue
 			}
@@ -229,9 +210,26 @@ func (v *VariableAggregatorComponent) Invoke(ctx context.Context, inputs map[str
 	return out, nil
 }
 
+// normalizeSelectorRef accepts selector maps from the UI and plain strings
+// from SDK/API-built canvases. Invalid or empty selectors are skipped.
+func normalizeSelectorRef(raw any) string {
+	var ref string
+	switch sel := raw.(type) {
+	case string:
+		ref = sel
+	case map[string]any:
+		ref, _ = sel["value"].(string)
+	default:
+		return ""
+	}
+	ref = strings.TrimSpace(ref)
+	ref = strings.Trim(ref, "{}")
+	return strings.TrimSpace(ref)
+}
+
 // Stream mirrors Invoke; VariableAggregator is a single-shot reduce.
-func (v *VariableAggregatorComponent) Stream(ctx context.Context, inputs map[string]any) (<-chan map[string]any, error) {
-	out, err := v.Invoke(ctx, inputs)
+func (v *VariableAggregatorComponent) Stream(ctx context.Context, db *gorm.DB, inputs map[string]any) (<-chan map[string]any, error) {
+	out, err := v.Invoke(ctx, db, inputs)
 	if err != nil {
 		return nil, err
 	}
@@ -239,6 +237,16 @@ func (v *VariableAggregatorComponent) Stream(ctx context.Context, inputs map[str
 	ch <- out
 	close(ch)
 	return ch, nil
+}
+
+// GetInputForm returns the runtime input form consumed by the debug UI.
+func (v *VariableAggregatorComponent) GetInputForm() map[string]any {
+	return map[string]any{
+		"variables": map[string]any{
+			"name": "Variables",
+			"type": "line",
+		},
+	}
 }
 
 // Inputs returns the public parameter surface. The "variables" key

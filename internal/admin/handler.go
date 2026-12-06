@@ -17,17 +17,21 @@
 package admin
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"ragflow/internal/common"
 	"ragflow/internal/engine"
-	"ragflow/internal/engine/redis"
+	"ragflow/internal/engine/kvrocks"
 	"ragflow/internal/server"
 	"ragflow/internal/service"
+	"ragflow/internal/storage"
 	"ragflow/internal/utility"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -47,123 +51,72 @@ func NewHandler(svc *Service) *Handler {
 	}
 }
 
-// SuccessResponse success response
-type SuccessResponse struct {
-	Code    int         `json:"code"`
-	Message string      `json:"message"`
-	Data    interface{} `json:"data"`
-}
-
 // ErrorResponse error response
 type ErrorResponse struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
 }
 
-// success returns success response
-func success(c *gin.Context, data interface{}, message string) {
-	c.JSON(200, SuccessResponse{
-		Code:    0,
-		Message: message,
-		Data:    data,
-	})
-}
-
-// successNoData returns success response without data
-func successNoData(c *gin.Context, message string) {
-	c.JSON(200, SuccessResponse{
-		Code:    0,
-		Message: message,
-		Data:    nil,
-	})
-}
-
-// error returns error response
-func errorResponse(c *gin.Context, message string, code int) {
-	c.JSON(code, ErrorResponse{
-		Code:    code,
-		Message: message,
-	})
-}
-
-func responseWithCode(c *gin.Context, message string, httpCode int, errorCode common.ErrorCode) {
-	if message == "" {
-		c.JSON(httpCode, ErrorResponse{
-			Code:    int(errorCode),
-			Message: errorCode.Message(),
-		})
+// Healthz to get system health
+func (h *Handler) Healthz(c *gin.Context) {
+	result, allOK := service.GetComponentsHealthz(c.Request.Context())
+	if allOK {
+		common.RespondSuccess(c, result, "success")
 	} else {
-		c.JSON(httpCode, ErrorResponse{
-			Code:    int(errorCode),
-			Message: message,
-		})
+		common.Respond(c, http.StatusInternalServerError, common.CodeServerError, result, "")
 	}
 }
 
-// Health check
-func (h *Handler) Health(c *gin.Context) {
-	c.JSON(200, gin.H{"status": "ok"})
+// Live endpoint
+func (h *Handler) Live(c *gin.Context) {
+	common.RespondSuccess(c, nil, "")
 }
 
 // Ping ping endpoint
 func (h *Handler) Ping(c *gin.Context) {
-	successNoData(c, "pong")
+	common.RespondSuccess(c, nil, "pong")
 }
 
 // Login handle admin login
 // @Summary Admin Login
-// @Description Admin login verification using email, only superuser can login
+// @Description Admin login verification using email, only superuser can log in
 // @Tags admin
-// @Accept json
-// @Produce json
+// @Accept JSON
+// @Produce JSON
 // @Param request body service.EmailLoginRequest true "login info with email"
 // @Success 200 {object} map[string]interface{}
 // @Router /admin/login [post]
 func (h *Handler) Login(c *gin.Context) {
+	ctx := c.Request.Context()
 	var req service.EmailLoginRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"code":    common.CodeBadRequest,
-			"message": err.Error(),
-		})
+		common.Respond(c, http.StatusBadRequest, common.CodeBadRequest, nil, err.Error())
 		return
 	}
 
 	// Use userService.LoginByEmail with adminLogin=true
 	// This allows default admin account to log in admin system
-	user, code, err := h.userService.LoginByEmail(&req)
+	user, code, err := h.userService.LoginByEmail(ctx, &req)
 	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"code":    code,
-			"message": err.Error(),
-		})
+		common.RespondError(c, code, err.Error())
 		return
 	}
 
 	// Check if user is superuser (admin)
 	if user.IsSuperuser == nil || !*user.IsSuperuser {
-		c.JSON(http.StatusOK, gin.H{
-			"code":    common.CodeForbidden,
-			"message": "Only superuser can login admin system",
-		})
+		common.RespondError(c, common.CodeForbidden, "Only superuser can login admin system")
 		return
 	}
 
-	secretKey, err := server.GetSecretKey(redis.Get())
+	secretKey, err := server.GetSecretKey(ctx, kvrocks.Get())
 	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"code":    common.CodeServerError,
-			"message": fmt.Sprintf("Failed to get secret key: %s", err.Error()),
-		})
+		common.RespondError(c, common.CodeServerError, fmt.Sprintf("Failed to get secret key: %s", err.Error()))
 		return
 	}
 
-	authToken, err := utility.DumpAccessToken(*user.AccessToken, secretKey)
+	authToken, err := common.DumpAccessToken(*user.AccessToken, "", secretKey)
 	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"code":    common.CodeServerError,
-			"message": fmt.Sprintf("Failed to generate auth token: %s", err.Error()),
-		})
+		common.RespondError(c, common.CodeServerError, fmt.Sprintf("Failed to generate auth token: %s", err.Error()))
 		return
 	}
 
@@ -175,93 +128,139 @@ func (h *Handler) Login(c *gin.Context) {
 	c.Header("Access-Control-Allow-Headers", "*")
 	c.Header("Access-Control-Expose-Headers", "Authorization")
 
-	c.JSON(http.StatusOK, gin.H{
-		"code":    common.CodeSuccess,
-		"message": "Welcome back!",
-		"data":    user,
-	})
+	common.RespondSuccess(c, user, "Welcome back!")
 }
 
 // Logout handle logout
 func (h *Handler) Logout(c *gin.Context) {
 	user, exists := c.Get("user")
 	if !exists {
-		errorResponse(c, "Not authenticated", 401)
+		common.RespondError(c, common.CodeUnauthorized, "Not authenticated")
 		return
 	}
 
-	if err := h.service.Logout(user); err != nil {
-		errorResponse(c, err.Error(), 500)
+	ctx := c.Request.Context()
+	if err := h.service.Logout(ctx, user); err != nil {
+		common.RespondError(c, common.CodeServerError, err.Error())
 		return
 	}
 
-	successNoData(c, "Logout successful")
+	common.RespondSuccess(c, nil, "Logout successful")
 }
 
 // AuthCheck check admin auth
 func (h *Handler) AuthCheck(c *gin.Context) {
-	successNoData(c, "Admin is authorized")
-}
-
-// ListUsersRequest list users request
-type ListUsersRequest struct {
-	Enterprise *bool   `json:"enterprise"`
-	UserStatus *string `json:"user_status"`
-	OrderBy    *string `json:"order_by"`
-	Top        *int    `json:"top"`
-	Days       *int    `json:"days"`
-	Quota      *int    `json:"quota"`
-	Plan       *string `json:"plan"`
+	common.RespondSuccess(c, nil, "Admin is authorized")
 }
 
 // ListUsers handle list users
 func (h *Handler) ListUsers(c *gin.Context) {
 
-	var err error
-	var pageInt int
-	page := c.Param("page")
-	if page == "" {
-		pageInt = 0
-	} else {
-		pageInt, err = strconv.Atoi(page)
+	name := c.DefaultQuery("keyword", "")
+	status := c.DefaultQuery("status", "")
+	role := c.DefaultQuery("role", "")
+	sort := c.DefaultQuery("sort", "")     // asc or desc
+	orderBy := c.DefaultQuery("order", "") // order by field
+	// The admin UI and existing admin clients request the user list without
+	// pagination and slice it client-side, so omitting both page and page_size
+	// returns every user (pageSizeInt=0). When pagination is requested, use
+	// the standard pagination parser.
+	query := c.Request.URL.Query()
+	var (
+		pageInt     int
+		pageSizeInt int
+	)
+	if query.Has("page") || query.Has("page_size") {
+		var err error
+		pageInt, pageSizeInt, err = common.ParsePagination(query)
 		if err != nil {
-			errorResponse(c, "Page must be an integer", 400)
+			common.RespondError(c, common.CodeBadRequest, err.Error())
 			return
 		}
-	}
-
-	var pageSizeInt int
-	pageSize := c.Param("page_size")
-	if pageSize == "" {
+	} else {
+		pageInt = 1
 		pageSizeInt = 0
-	} else {
-		pageSizeInt, err = strconv.Atoi(pageSize)
-		if err != nil {
-			errorResponse(c, "Page size must be an integer", 400)
-			return
-		}
 	}
 
-	var req ListUsersRequest
+	plan := c.Query("plan") // plan name
+	topInt, err := common.ParseRequestIntPositive(c, c.Query("top"), "top", 0)
+	if err != nil {
+		common.RespondError(c, common.CodeBadRequest, err.Error())
+		return
+	}
+	if !validateAdminUserListPagination(c, pageInt, pageSizeInt, topInt) {
+		return
+	}
+	// quota is optional: nil when the query param is absent, &v when present
+	// (including 0). This lets ListUsersEE distinguish "no quota filter" from
+	// "filter by quota threshold 0".
+	var quotaPtr *int
+	if quotaStr := c.Query("quota"); quotaStr != "" {
+		q, err := common.ParseRequestIntPositive(c, quotaStr, "quota", 0)
+		if err != nil {
+			common.RespondError(c, common.CodeBadRequest, err.Error())
+			return
+		}
+		if q > 100 {
+			common.RespondError(c, common.CodeBadRequest, "Quota must be less than or equal to 100")
+			return
+		}
+		quotaPtr = &q
+	}
+	daysInt, err := common.ParseRequestIntPositive(c, c.Query("days"), "days", 0)
+	if err != nil {
+		common.RespondError(c, common.CodeBadRequest, err.Error())
+		return
+	}
+
+	ctx := c.Request.Context()
 	var users []map[string]interface{}
-	if err = c.ShouldBindJSON(&req); err != nil {
-		users, err = h.service.ListUsers(pageInt, pageSizeInt)
-		if err != nil {
-			errorResponse(c, err.Error(), 500)
-			return
-		}
-
-		success(c, users, "Get all users")
-	} else {
-		users, err = h.service.ListUsersEnterprise(pageInt, pageSizeInt, req.UserStatus, req.OrderBy, req.Plan, req.Top, req.Days, req.Quota)
-		if err != nil {
-			errorResponse(c, err.Error(), 500)
-			return
-		}
-
-		success(c, users, "list users")
+	var total int64
+	switch common.GetRAGFlowType() {
+	case common.OpenSourceVersion:
+		users, total, err = h.service.ListUsers(ctx, pageInt, pageSizeInt, name, status, sort, orderBy)
+	case common.EnterpriseEdition:
+		users, total, err = h.service.ListUsersEE(ctx, pageInt, pageSizeInt, name, status, role, sort, orderBy, plan, topInt, daysInt, quotaPtr)
+	default:
+		common.RespondError(c, common.CodeBadRequest, "Invalid RAGFlow type")
+		return
 	}
+	if errors.Is(err, errInvalidUserListQuery) {
+		common.RespondError(c, common.CodeBadRequest, err.Error())
+		return
+	}
+	if err != nil {
+		common.RespondError(c, common.CodeServerError, err.Error())
+		return
+	}
+	common.RespondSuccessList(c, users, "List users", total)
+}
 
+func validateAdminUserListPagination(c *gin.Context, page, pageSize, top int) bool {
+	// pageSize==0 is the "unpaged" sentinel: it only arrives from the omitted
+	// page_size default, because an explicit page_size=0 is rejected here.
+	query := c.Request.URL.Query()
+	if page < 1 || (pageSize < 1 && query.Has("page_size")) {
+		common.RespondError(c, common.CodeBadRequest, "page and page_size must be positive integers")
+		return false
+	}
+	if query.Has("top") {
+		if top < 1 {
+			common.RespondError(c, common.CodeBadRequest, "top must be a positive integer")
+			return false
+		}
+		if query.Has("page") || query.Has("page_size") {
+			common.RespondError(c, common.CodeBadRequest, "top cannot be combined with page or page_size")
+			return false
+		}
+		switch strings.ToLower(strings.TrimSpace(c.Query("order"))) {
+		case "storage", "documents", "index":
+		default:
+			common.RespondError(c, common.CodeBadRequest, "top is only supported for storage, documents and index")
+			return false
+		}
+	}
+	return true
 }
 
 // CreateUserHTTPRequest create user request
@@ -275,65 +274,64 @@ type CreateUserHTTPRequest struct {
 func (h *Handler) CreateUser(c *gin.Context) {
 	var req CreateUserHTTPRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		errorResponse(c, "Username and password are required", 400)
+		common.RespondError(c, common.CodeBadRequest, "Username and password are required")
 		return
 	}
 
 	if req.Role == "" {
 		req.Role = "user"
 	}
+	ctx := c.Request.Context()
 
-	userInfo, err := h.service.CreateUser(req.Username, req.Password, req.Role)
+	userInfo, err := h.service.CreateUser(ctx, req.Username, req.Password, req.Role)
 	if err != nil {
-		errorResponse(c, err.Error(), 500)
+		common.RespondError(c, common.CodeServerError, err.Error())
 		return
 	}
 
-	success(c, userInfo, "User created successfully")
+	common.RespondSuccess(c, userInfo, "User created successfully")
+}
+
+func getUserName(c *gin.Context) (string, error) {
+	username := c.Param("username")
+	if username == "" {
+		err := errors.New("username is required")
+		common.RespondError(c, common.CodeBadRequest, err.Error())
+		return "", err
+	}
+	return username, nil
 }
 
 // GetUser handle get user
 func (h *Handler) GetUser(c *gin.Context) {
-	encodedUsername := c.Param("username")
-	username, err := common.DecodeFromBase64(encodedUsername)
+	username, err := getUserName(c)
 	if err != nil {
-		errorResponse(c, err.Error(), 400)
-		return
-	}
-	if username == "" {
-		errorResponse(c, "Username is required", 400)
 		return
 	}
 
-	userDetails, err := h.service.GetUserDetails(username)
+	userDetails, err := h.service.GetUserDetails(c.Request.Context(), username)
 	if err != nil {
 		if errors.Is(err, common.ErrUserNotFound) {
-			errorResponse(c, "User not found", 404)
+			common.RespondError(c, common.CodeNotFound, "User not found")
 			return
 		}
-		errorResponse(c, err.Error(), 500)
+		common.RespondError(c, common.CodeServerError, err.Error())
 		return
 	}
 
-	success(c, userDetails, "")
+	common.RespondSuccessList(c, []map[string]interface{}{userDetails}, "")
 }
 
 // DeleteUser handle delete user
 func (h *Handler) DeleteUser(c *gin.Context) {
-	encodedUsername := c.Param("username")
-	username, err := common.DecodeFromBase64(encodedUsername)
+	username, err := getUserName(c)
 	if err != nil {
-		errorResponse(c, err.Error(), 400)
-		return
-	}
-	if username == "" {
-		errorResponse(c, "Username is required", 400)
 		return
 	}
 
-	result, err := h.service.DeleteUser(username)
+	result, err := h.service.DeleteUser(c.Request.Context(), username)
 	if err != nil {
-		errorResponse(c, err.Error(), 500)
+		common.RespondError(c, common.CodeServerError, err.Error())
 		return
 	}
 
@@ -342,7 +340,7 @@ func (h *Handler) DeleteUser(c *gin.Context) {
 		detailsMsg += detail + "\n"
 	}
 
-	successNoData(c, detailsMsg)
+	common.RespondSuccess(c, nil, detailsMsg)
 }
 
 // ChangePasswordHTTPRequest change password request
@@ -352,29 +350,24 @@ type ChangePasswordHTTPRequest struct {
 
 // ChangePassword handle change password
 func (h *Handler) ChangePassword(c *gin.Context) {
-	encodedUsername := c.Param("username")
-	username, err := common.DecodeFromBase64(encodedUsername)
+	username, err := getUserName(c)
 	if err != nil {
-		errorResponse(c, err.Error(), 400)
-		return
-	}
-	if username == "" {
-		errorResponse(c, "Username is required", 400)
 		return
 	}
 
 	var req ChangePasswordHTTPRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		errorResponse(c, "New password is required", 400)
+	if err = c.ShouldBindJSON(&req); err != nil {
+		common.RespondError(c, common.CodeBadRequest, "New password is required")
 		return
 	}
 
-	if err := h.service.ChangePassword(username, req.NewPassword); err != nil {
-		errorResponse(c, err.Error(), 500)
+	ctx := c.Request.Context()
+	if err = h.service.ChangePassword(ctx, username, req.NewPassword); err != nil {
+		common.RespondError(c, common.CodeServerError, err.Error())
 		return
 	}
 
-	successNoData(c, "Password updated successfully")
+	common.RespondSuccess(c, nil, "Password updated successfully")
 }
 
 // UpdateActivateStatusHTTPRequest update activate status request
@@ -384,287 +377,250 @@ type UpdateActivateStatusHTTPRequest struct {
 
 // UpdateUserActivateStatus handle update user activate status
 func (h *Handler) UpdateUserActivateStatus(c *gin.Context) {
-	encodedUsername := c.Param("username")
-	username, err := common.DecodeFromBase64(encodedUsername)
+	username, err := getUserName(c)
 	if err != nil {
-		errorResponse(c, err.Error(), 400)
-		return
-	}
-	if username == "" {
-		errorResponse(c, "Username is required", 400)
 		return
 	}
 
 	var req UpdateActivateStatusHTTPRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		errorResponse(c, "Activation status is required", 400)
+	if err = c.ShouldBindJSON(&req); err != nil {
+		common.RespondError(c, common.CodeBadRequest, "Activation status is required")
 		return
 	}
 
 	if req.ActivateStatus != "on" && req.ActivateStatus != "off" {
-		errorResponse(c, "Activation status must be 'on' or 'off'", 400)
+		common.RespondError(c, common.CodeBadRequest, "Activation status must be 'on' or 'off'")
 		return
 	}
 
 	isActive := req.ActivateStatus == "on"
-	if err := h.service.UpdateUserActivateStatus(username, isActive); err != nil {
-		errorResponse(c, err.Error(), 500)
+	ctx := c.Request.Context()
+	if err = h.service.UpdateUserActivateStatus(ctx, username, isActive); err != nil {
+		common.RespondError(c, common.CodeServerError, err.Error())
 		return
 	}
 
-	successNoData(c, "Activation status updated")
+	common.RespondSuccess(c, nil, "Activation status updated")
 }
 
 // GrantAdmin handle grant admin role
 func (h *Handler) GrantAdmin(c *gin.Context) {
-	encodedUsername := c.Param("username")
-	username, err := common.DecodeFromBase64(encodedUsername)
+	username, err := getUserName(c)
 	if err != nil {
-		errorResponse(c, err.Error(), 400)
-		return
-	}
-	if username == "" {
-		errorResponse(c, "Username is required", 400)
 		return
 	}
 
 	// Get current user email from context
 	email, _ := c.Get("email")
 	if email != nil && email.(string) == username {
-		errorResponse(c, "can't grant current user: "+username, 409)
+		common.RespondError(c, common.CodeConflict, "can't grant current user: "+username)
 		return
 	}
 
-	if err := h.service.GrantAdmin(username); err != nil {
-		errorResponse(c, err.Error(), 500)
+	ctx := c.Request.Context()
+	if err = h.service.GrantAdmin(ctx, username); err != nil {
+		common.RespondError(c, common.CodeServerError, err.Error())
 		return
 	}
 
-	successNoData(c, "Admin role granted")
+	common.RespondSuccess(c, nil, "Admin role granted")
 }
 
 // RevokeAdmin handle revoke admin role
 func (h *Handler) RevokeAdmin(c *gin.Context) {
-	encodedUsername := c.Param("username")
-	username, err := common.DecodeFromBase64(encodedUsername)
+	username, err := getUserName(c)
 	if err != nil {
-		errorResponse(c, err.Error(), 400)
-		return
-	}
-	if username == "" {
-		errorResponse(c, "Username is required", 400)
 		return
 	}
 
 	// Get current user email from context
 	email, _ := c.Get("email")
 	if email != nil && email.(string) == username {
-		errorResponse(c, "can't revoke current user: "+username, 409)
+		common.RespondError(c, common.CodeConflict, "can't revoke current user: "+username)
 		return
 	}
 
-	if err := h.service.RevokeAdmin(username); err != nil {
-		errorResponse(c, err.Error(), 500)
+	ctx := c.Request.Context()
+	if err = h.service.RevokeAdmin(ctx, username); err != nil {
+		common.RespondError(c, common.CodeServerError, err.Error())
 		return
 	}
 
-	successNoData(c, "Admin role revoked")
+	common.RespondSuccess(c, nil, "Admin role revoked")
 }
 
 // ListUserAPITokens handle get user API keys
 func (h *Handler) ListUserAPITokens(c *gin.Context) {
-	encodedUsername := c.Param("username")
-	username, err := common.DecodeFromBase64(encodedUsername)
+	username, err := getUserName(c)
 	if err != nil {
-		errorResponse(c, err.Error(), 400)
-		return
-	}
-	if username == "" {
-		errorResponse(c, "Username is required", 400)
 		return
 	}
 
-	apiKeys, err := h.service.ListUserAPITokens(username)
+	ctx := c.Request.Context()
+	apiKeys, err := h.service.ListUserAPITokens(ctx, username)
 	if err != nil {
-		errorResponse(c, err.Error(), 500)
+		common.RespondError(c, common.CodeServerError, err.Error())
 		return
 	}
 
-	success(c, apiKeys, "Get user API keys")
+	common.RespondSuccessList(c, apiKeys, "Get user API keys")
 }
 
 // GenerateUserAPIToken handle generate user API key
 func (h *Handler) GenerateUserAPIToken(c *gin.Context) {
-	encodedUsername := c.Param("username")
-	username, err := common.DecodeFromBase64(encodedUsername)
+	username, err := getUserName(c)
 	if err != nil {
-		errorResponse(c, err.Error(), 400)
-		return
-	}
-	if username == "" {
-		errorResponse(c, "Username is required", 400)
 		return
 	}
 
-	apiKey, err := h.service.GenerateUserAPIToken(username)
+	ctx := c.Request.Context()
+	apiKey, err := h.service.GenerateUserAPIToken(ctx, username)
 	if err != nil {
-		errorResponse(c, err.Error(), 500)
+		common.RespondError(c, common.CodeServerError, err.Error())
 		return
 	}
 
-	success(c, apiKey, "API key generated successfully")
+	common.RespondSuccess(c, apiKey, "API key generated successfully")
 }
 
 // DeleteUserAPIToken handle delete user API key
 func (h *Handler) DeleteUserAPIToken(c *gin.Context) {
-	encodedUsername := c.Param("username")
-	username, err := common.DecodeFromBase64(encodedUsername)
+	username, err := getUserName(c)
 	if err != nil {
-		errorResponse(c, err.Error(), 400)
 		return
 	}
 	key := c.Param("token")
-	if username == "" || key == "" {
-		errorResponse(c, "Username and key are required", 400)
+	if key == "" {
+		common.RespondError(c, common.CodeBadRequest, "Username and key are required")
 		return
 	}
 
-	if err := h.service.DeleteUserAPIToken(username, key); err != nil {
-		errorResponse(c, err.Error(), 404)
+	ctx := c.Request.Context()
+	if err = h.service.DeleteUserAPIToken(ctx, username, key); err != nil {
+		common.RespondError(c, common.CodeBadRequest, err.Error())
 		return
 	}
 
-	successNoData(c, "API key deleted successfully")
+	common.RespondSuccess(c, nil, "API key deleted successfully")
 }
 
 // GetServices handle get all services
 func (h *Handler) GetServices(c *gin.Context) {
-	services, err := h.service.ListServices()
+	ctx := c.Request.Context()
+	services, err := h.service.ListServices(ctx)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"code":    common.CodeServerError,
-			"message": err.Error(),
-		})
+		common.Respond(c, http.StatusInternalServerError, common.CodeBadRequest, nil, err.Error())
 		return
 	}
 
-	success(c, services, "Get all services")
+	common.RespondSuccessList(c, services, "Get all services")
 }
 
 // GetServicesByType handle get services by type
 func (h *Handler) GetServicesByType(c *gin.Context) {
 	serviceType := c.Param("service_type")
 	if serviceType == "" {
-		errorResponse(c, "Service type is required", 400)
+		common.RespondError(c, common.CodeBadRequest, "Service type is required")
 		return
 	}
 
 	services, err := h.service.GetServicesByType(serviceType)
 	if err != nil {
-		errorResponse(c, err.Error(), 500)
+		common.RespondError(c, common.CodeServerError, err.Error())
 		return
 	}
 
-	success(c, services, "")
+	common.RespondSuccessList(c, services, "")
 }
 
 // GetService handle get service details
 func (h *Handler) GetService(c *gin.Context) {
-	serviceID := c.Param("service_id")
-	if serviceID == "" {
-		errorResponse(c, "Service ID is required", 400)
+	serviceName := c.Param("service_name")
+	if serviceName == "" {
+		common.RespondError(c, common.CodeBadRequest, "Service name is required")
 		return
 	}
 
-	// Get all services and find the one with matching ID
-	allConfigs := server.GetAllConfigs()
+	ctx := c.Request.Context()
+	services, err := h.service.ListServices(ctx)
+	if err != nil {
+		common.RespondError(c, common.CodeServerError, err.Error())
+		return
+	}
 
-	var targetService map[string]interface{}
-	for _, config := range allConfigs {
-		if id, ok := config["id"]; ok {
-			if strconv.Itoa(id.(int)) == serviceID {
-				targetService = config
-				break
-			}
+	for _, serviceInstance := range services {
+		if serviceInstance.Name == serviceName {
+			common.RespondSuccess(c, serviceInstance, "")
+			return
 		}
 	}
 
-	if targetService == nil {
-		errorResponse(c, "Service not found", 404)
-		return
-	}
-
-	serviceStatus, err := h.service.GetServiceDetails(targetService)
-	if err != nil {
-		errorResponse(c, err.Error(), 500)
-		return
-	}
-
-	success(c, serviceStatus, "")
+	common.RespondError(c, common.CodeNotFound, "Service not found")
 }
 
 // ShutdownService handle shutdown service
 func (h *Handler) ShutdownService(c *gin.Context) {
-	serviceID := c.Param("service_id")
-	if serviceID == "" {
-		errorResponse(c, "Service ID is required", 400)
+	serviceName := c.Param("service_name")
+	if serviceName == "" {
+		common.RespondError(c, common.CodeBadRequest, "Service name is required")
 		return
 	}
 
-	result, err := h.service.ShutdownService(serviceID)
+	result, err := h.service.ShutdownService(serviceName)
 	if err != nil {
-		errorResponse(c, err.Error(), 500)
+		common.RespondError(c, common.CodeServerError, err.Error())
 		return
 	}
 
-	success(c, result, "")
+	common.RespondSuccess(c, result, "")
 }
 
 // StartService handle start service
 func (h *Handler) StartService(c *gin.Context) {
-	serviceID := c.Param("service_id")
-	if serviceID == "" {
-		errorResponse(c, "Service ID is required", 400)
+	serviceName := c.Param("service_name")
+	if serviceName == "" {
+		common.RespondError(c, common.CodeBadRequest, "Service name is required")
 		return
 	}
 
-	result, err := h.service.StartService(serviceID)
+	result, err := h.service.StartService(serviceName)
 	if err != nil {
-		errorResponse(c, err.Error(), 500)
+		common.RespondError(c, common.CodeServerError, err.Error())
 		return
 	}
 
-	success(c, result, "")
+	common.RespondSuccess(c, result, "")
 }
 
 // RestartService handle restart service
 func (h *Handler) RestartService(c *gin.Context) {
-	serviceID := c.Param("service_id")
-	if serviceID == "" {
-		errorResponse(c, "Service ID is required", 400)
+	serviceName := c.Param("service_name")
+	if serviceName == "" {
+		common.RespondError(c, common.CodeBadRequest, "Service name is required")
 		return
 	}
 
-	result, err := h.service.RestartService(serviceID)
+	result, err := h.service.RestartService(serviceName)
 	if err != nil {
-		errorResponse(c, err.Error(), 500)
+		common.RespondError(c, common.CodeServerError, err.Error())
 		return
 	}
 
-	success(c, result, "")
+	common.RespondSuccess(c, result, "")
 }
 
 // ListVariables handle list variables
 func (h *Handler) ListVariables(c *gin.Context) {
+	ctx := c.Request.Context()
 	// Check if request has body content
 	if c.Request.ContentLength == 0 || c.Request.ContentLength == -1 {
 		// List all variables
-		variables, err := h.service.ListAllVariables()
+		variables, err := h.service.ListAllVariables(ctx)
 		if err != nil {
-			errorResponse(c, err.Error(), 500)
+			common.RespondError(c, common.CodeServerError, err.Error())
 			return
 		}
-		success(c, variables, "")
+		common.RespondSuccessList(c, variables, "")
 		return
 	}
 
@@ -673,27 +629,22 @@ func (h *Handler) ListVariables(c *gin.Context) {
 		VarName string `json:"var_name"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
-		errorResponse(c, "Invalid request body", 400)
+		common.RespondError(c, common.CodeBadRequest, "Invalid request body")
 		return
 	}
 
 	if req.VarName == "" {
-		errorResponse(c, "Var name is required", 400)
+		common.RespondError(c, common.CodeBadRequest, "Var name is required")
 		return
 	}
 
-	variable, err := h.service.GetVariable(req.VarName)
+	variable, err := h.service.GetVariable(ctx, req.VarName)
 	if err != nil {
-		// Check if it's an AdminException
-		if adminErr, ok := err.(*AdminException); ok {
-			errorResponse(c, adminErr.Message, 400)
-			return
-		}
-		errorResponse(c, err.Error(), 500)
+		common.RespondError(c, common.CodeServerError, err.Error())
 		return
 	}
 
-	success(c, variable, "")
+	common.RespondSuccessList(c, variable, "")
 }
 
 // ShowVariable handle show variable
@@ -701,203 +652,194 @@ func (h *Handler) ShowVariable(c *gin.Context) {
 	encodedVarName := c.Param("var_name")
 	varName, err := common.DecodeFromBase64(encodedVarName)
 	if err != nil {
-		errorResponse(c, err.Error(), 400)
+		common.RespondError(c, common.CodeBadRequest, err.Error())
 		return
 	}
 	if varName == "" {
-		errorResponse(c, "Var name is required", 400)
+		common.RespondError(c, common.CodeBadRequest, "Var name is required")
 		return
 	}
 
-	variable, err := h.service.GetVariable(varName)
+	ctx := c.Request.Context()
+	variable, err := h.service.GetVariable(ctx, varName)
 	if err != nil {
-		errorResponse(c, err.Error(), 500)
+		common.RespondError(c, common.CodeServerError, err.Error())
 		return
 	}
 
-	success(c, variable, "")
+	common.RespondSuccessList(c, variable, "")
 }
 
 // SetVariableHTTPRequest set variable request
 type SetVariableHTTPRequest struct {
-	VarName  string `json:"var_name" binding:"required"`
-	VarValue string `json:"var_value" binding:"required"`
+	VarName  string          `json:"var_name"`
+	VarValue json.RawMessage `json:"var_value"`
+}
+
+// Missing values are reported separately from unparsable ones so the client can
+// tell "you forgot the field" apart from "the field is malformed".
+var (
+	errMissingVariableValue = errors.New("Var value is required")
+	errInvalidVariableValue = errors.New("Var value is invalid")
+)
+
+// flattenedVariableValue renders a JSON value into the textual form stored in
+// system_settings.value. Every data type shares that one textual column, so
+// scalars arriving as their native JSON types are rendered back to their
+// literal instead of being rejected for not being a JSON string. Objects and
+// arrays keep their JSON encoding verbatim, which is the stored form of
+// json-typed settings.
+func (r SetVariableHTTPRequest) flattenedVariableValue() (string, error) {
+	raw := bytes.TrimSpace(r.VarValue)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return "", errMissingVariableValue
+	}
+
+	var text string
+	if err := json.Unmarshal(raw, &text); err == nil {
+		return text, nil
+	}
+
+	var boolean bool
+	if err := json.Unmarshal(raw, &boolean); err == nil {
+		return strconv.FormatBool(boolean), nil
+	}
+
+	var number json.Number
+	if err := json.Unmarshal(raw, &number); err == nil {
+		return number.String(), nil
+	}
+
+	if json.Valid(raw) {
+		return string(raw), nil
+	}
+	return "", errInvalidVariableValue
 }
 
 // SetVariable handle set variable
-// Python logic: update or create a system setting with the given name and value
 func (h *Handler) SetVariable(c *gin.Context) {
 	var req SetVariableHTTPRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		errorResponse(c, "Var name is required", 400)
+		common.RespondError(c, common.CodeBadRequest, "Invalid request body: "+err.Error())
 		return
 	}
 
 	if req.VarName == "" {
-		errorResponse(c, "Var name is required", 400)
+		common.RespondError(c, common.CodeBadRequest, "Var name is required")
 		return
 	}
 
-	if req.VarValue == "" {
-		errorResponse(c, "Var value is required", 400)
+	varValue, err := req.flattenedVariableValue()
+	if err != nil {
+		common.RespondError(c, common.CodeBadRequest, err.Error())
 		return
 	}
 
-	if err := h.service.SetVariable(req.VarName, req.VarValue); err != nil {
-		// Check if it's an AdminException
-		if adminErr, ok := err.(*AdminException); ok {
-			errorResponse(c, adminErr.Message, 400)
-			return
-		}
-		errorResponse(c, err.Error(), 500)
+	ctx := c.Request.Context()
+	if err := h.service.SetVariable(ctx, req.VarName, varValue); err != nil {
+		common.RespondError(c, common.CodeServerError, err.Error())
 		return
 	}
 
-	successNoData(c, "Set variable successfully")
+	common.RespondSuccess(c, nil, "Set variable successfully")
 }
 
-// ListConfigs handle list configs
+// ListConfigs returns configurations, including plaintext credentials, for
+// superuser inspection. AuthMiddleware enforces superuser access.
 func (h *Handler) ListConfigs(c *gin.Context) {
 	configs, err := h.service.ListAllConfigs()
 	if err != nil {
-		errorResponse(c, err.Error(), 500)
+		common.RespondError(c, common.CodeServerError, err.Error())
 		return
 	}
 
-	success(c, configs, "")
+	common.RespondSuccessList(c, configs, "")
 }
 
 // ListEnvironments handle list environments
 func (h *Handler) ListEnvironments(c *gin.Context) {
 	environments, err := h.service.ListEnvironments()
 	if err != nil {
-		errorResponse(c, err.Error(), 500)
+		common.RespondError(c, common.CodeServerError, err.Error())
 		return
 	}
 
-	success(c, environments, "")
+	common.RespondSuccessList(c, environments, "")
 }
 
 // GetVersion handle get version
 func (h *Handler) GetVersion(c *gin.Context) {
-	version := h.service.GetVersion()
-	success(c, gin.H{"version": version}, "")
-}
-
-// GetFingerprint handle get system fingerprint
-func (h *Handler) GetFingerprint(c *gin.Context) {
-	c.JSON(http.StatusNotImplemented, gin.H{
-		"code":    common.CodeServerError,
-		"message": "method not implemented",
-	})
-	return
-}
-
-type SetLicenseHTTPRequest struct {
-	License string `json:"license" binding:"required"`
-}
-
-// SetLicense to set system license
-func (h *Handler) SetLicense(c *gin.Context) {
-	c.JSON(http.StatusNotImplemented, gin.H{
-		"code":    common.CodeServerError,
-		"message": "method not implemented",
-	})
-	return
-}
-
-type SetLicenseConfigHTTPRequest struct {
-	TimeRecordSaveInterval int64 `json:"value1" binding:"required"`
-	TimeRecordTaskDuration int64 `json:"value2" binding:"required"`
-}
-
-func (h *Handler) UpdateLicenseConfig(c *gin.Context) {
-	c.JSON(http.StatusNotImplemented, gin.H{
-		"code":    common.CodeServerError,
-		"message": "method not implemented",
-	})
-	return
-}
-
-// ShowLicense to get system license
-func (h *Handler) ShowLicense(c *gin.Context) {
-	c.JSON(http.StatusNotImplemented, gin.H{
-		"code":    common.CodeServerError,
-		"message": "method not implemented",
-	})
-	return
+	version, versionType := h.service.GetVersion()
+	common.RespondSuccess(c, gin.H{"version": version, "version_type": versionType}, "")
 }
 
 // ListSandboxProviders handle list sandbox providers
 func (h *Handler) ListSandboxProviders(c *gin.Context) {
 	providers, err := h.service.ListSandboxProviders()
 	if err != nil {
-		errorResponse(c, err.Error(), 400)
+		writeSandboxError(c, err)
 		return
 	}
 
-	success(c, providers, "")
+	common.RespondSuccessList(c, providers, "")
 }
 
 // GetSandboxProviderSchema handle get sandbox provider schema
 func (h *Handler) GetSandboxProviderSchema(c *gin.Context) {
 	providerID := c.Param("provider_id")
 	if providerID == "" {
-		errorResponse(c, "Provider ID is required", 400)
+		common.Respond(c, http.StatusBadRequest, common.CodeBadRequest, nil, "Provider ID is required")
 		return
 	}
 
 	schema, err := h.service.GetSandboxProviderSchema(providerID)
 	if err != nil {
-		errorResponse(c, err.Error(), 400)
+		writeSandboxError(c, err)
 		return
 	}
 
-	success(c, schema, "")
+	common.RespondSuccess(c, schema, "")
 }
 
 // GetSandboxConfig handle get sandbox config
 func (h *Handler) GetSandboxConfig(c *gin.Context) {
-	config, err := h.service.GetSandboxConfig()
+	config, err := h.service.GetSandboxConfig(c.Request.Context(), c.Query("provider_type"))
 	if err != nil {
-		errorResponse(c, err.Error(), 400)
+		writeSandboxError(c, err)
 		return
 	}
 
-	success(c, config, "")
+	common.RespondSuccess(c, config, "")
 }
 
 // SetSandboxConfigHTTPRequest set sandbox config request
 type SetSandboxConfigHTTPRequest struct {
 	ProviderType string                 `json:"provider_type" binding:"required"`
 	Config       map[string]interface{} `json:"config"`
-	SetActive    bool                   `json:"set_active"`
+	SetActive    *bool                  `json:"set_active"`
 }
 
 // SetSandboxConfig handle set sandbox config
 func (h *Handler) SetSandboxConfig(c *gin.Context) {
 	var req SetSandboxConfigHTTPRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		errorResponse(c, "Request body is required", 400)
+		common.Respond(c, http.StatusBadRequest, common.CodeBadRequest, nil, "Invalid JSON request: provider_type must be a nonempty string, config an object, and set_active a boolean")
 		return
 	}
 
 	if req.ProviderType == "" {
-		errorResponse(c, "provider_type is required", 400)
+		common.Respond(c, http.StatusBadRequest, common.CodeBadRequest, nil, "Provider type is required")
 		return
 	}
 
-	// Default to true for backward compatibility
-	_ = c.Request.Body.Close()
-	req.SetActive = true
-
-	result, err := h.service.SetSandboxConfig(req.ProviderType, req.Config, req.SetActive)
+	setActive := req.SetActive == nil || *req.SetActive
+	result, err := h.service.SetSandboxConfig(c.Request.Context(), req.ProviderType, req.Config, setActive)
 	if err != nil {
-		errorResponse(c, err.Error(), 400)
+		writeSandboxError(c, err)
 		return
 	}
 
-	success(c, result, "Sandbox configuration updated successfully")
+	common.RespondSuccess(c, result, "Sandbox configuration updated successfully")
 }
 
 // TestSandboxConnectionHTTPRequest test sandbox connection request
@@ -910,59 +852,66 @@ type TestSandboxConnectionHTTPRequest struct {
 func (h *Handler) TestSandboxConnection(c *gin.Context) {
 	var req TestSandboxConnectionHTTPRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		errorResponse(c, "Request body is required", 400)
+		common.Respond(c, http.StatusBadRequest, common.CodeBadRequest, nil, "Invalid JSON request: provider_type must be a nonempty string and config an object")
 		return
 	}
 
 	if req.ProviderType == "" {
-		errorResponse(c, "provider_type is required", 400)
+		common.Respond(c, http.StatusBadRequest, common.CodeBadRequest, nil, "Provider type is required")
 		return
 	}
 
-	result, err := h.service.TestSandboxConnection(req.ProviderType, req.Config)
+	result, err := h.service.TestSandboxConnection(c.Request.Context(), req.ProviderType, req.Config)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"code":    common.CodeBadRequest,
-			"message": "Invalid access token",
-		})
+		writeSandboxError(c, err)
+		return
+	}
+	if success, ok := result["success"].(bool); ok && !success {
+		common.Respond(c, http.StatusBadRequest, common.CodeBadRequest, result, "Sandbox connection test failed")
 		return
 	}
 
-	success(c, result, "")
+	common.RespondSuccess(c, result, "")
 }
 
-// AuthMiddleware JWT auth middleware
-// Validates that the user is authenticated and is a superuser (admin)
+func writeSandboxError(c *gin.Context, err error) {
+	var coded *common.CodedError
+	if errors.As(err, &coded) {
+		common.Respond(c, http.StatusBadRequest, coded.Code, nil, coded.Message)
+		return
+	}
+	common.Respond(c, http.StatusInternalServerError, common.CodeServerError, nil, err.Error())
+}
+
+// AuthMiddleware authenticates system administrators for admin routes.
 func (h *Handler) AuthMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
+		ctx := c.Request.Context()
 		token := c.GetHeader("Authorization")
 		if token == "" {
-			errorResponse(c, "missing authorization header", 401)
+			common.RespondError(c, common.CodeUnauthorized, "Missing authorization header")
 			c.Abort()
 			return
 		}
 
 		// Get user by access token
-		user, code, err := h.userService.GetUserByToken(token)
+		identity, code, err := h.userService.ResolveAccessToken(ctx, token)
 		if err != nil {
-			c.JSON(http.StatusUnauthorized, gin.H{
-				"code":    code,
-				"message": "Invalid access token",
-			})
+			common.Respond(c, http.StatusUnauthorized, code, nil, "Invalid access token")
 			c.Abort()
 			return
 		}
 
-		if !*user.IsSuperuser {
-			c.JSON(http.StatusForbidden, gin.H{
-				"code":    common.CodeForbidden,
-				"message": "Permission denied",
-			})
+		user := identity.User
+		if user.IsSuperuser == nil || !*user.IsSuperuser {
+			common.Respond(c, http.StatusForbidden, common.CodeForbidden, nil, "Permission denied")
+			c.Abort()
 			return
 		}
 
 		c.Set("user", user)
 		c.Set("user_id", user.ID)
+		c.Set("tenant_id", identity.TenantID)
 		c.Set("email", user.Email)
 		c.Next()
 	}
@@ -970,16 +919,13 @@ func (h *Handler) AuthMiddleware() gin.HandlerFunc {
 
 // HandleNoRoute handle undefined routes
 func (h *Handler) HandleNoRoute(c *gin.Context) {
-	c.JSON(http.StatusNotFound, ErrorResponse{
-		Code:    404,
-		Message: "The requested resource was not found",
-	})
+	common.Respond(c, http.StatusNotFound, 404, nil, "The requested resource was not found")
 }
 
 // GetLogLevel returns the current log level
 func (h *Handler) GetLogLevel(c *gin.Context) {
-	level := common.GetLevel()
-	success(c, gin.H{"level": level}, "SUCCESS")
+	level := common.GetLogLevel()
+	common.RespondSuccess(c, gin.H{"level": level}, "SUCCESS")
 }
 
 // SetLogLevelRequest set log level request
@@ -991,16 +937,16 @@ type SetLogLevelRequest struct {
 func (h *Handler) SetLogLevel(c *gin.Context) {
 	var req SetLogLevelRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		errorResponse(c, "level is required", 400)
+		common.RespondError(c, common.CodeBadRequest, "Level is required")
 		return
 	}
 
-	if err := common.SetLevel(req.Level); err != nil {
-		errorResponse(c, err.Error(), 400)
+	if err := common.SetLogLevel(req.Level); err != nil {
+		common.RespondError(c, common.CodeBadRequest, err.Error())
 		return
 	}
 
-	success(c, gin.H{"level": req.Level}, "SUCCESS")
+	common.RespondSuccess(c, gin.H{"level": req.Level}, "SUCCESS")
 }
 
 func (h *Handler) ListMessagesFromQueue(c *gin.Context) {
@@ -1008,7 +954,7 @@ func (h *Handler) ListMessagesFromQueue(c *gin.Context) {
 	msgQueueEngine := engine.GetMessageQueueEngine()
 	messages, err := msgQueueEngine.ListMessages("ingestion", false)
 	if err != nil {
-		errorResponse(c, err.Error(), 400)
+		common.RespondError(c, common.CodeBadRequest, err.Error())
 		return
 	}
 	var result []map[string]string
@@ -1025,7 +971,7 @@ func (h *Handler) ListMessagesFromQueue(c *gin.Context) {
 		})
 	}
 
-	success(c, result, "List messages from queue successfully")
+	common.RespondSuccessList(c, result, "List messages from queue successfully")
 }
 
 type PublishMessageToQueueRequest struct {
@@ -1035,7 +981,7 @@ type PublishMessageToQueueRequest struct {
 func (h *Handler) PublishMessageToQueue(c *gin.Context) {
 	var req PublishMessageToQueueRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		errorResponse(c, "message is required", 400)
+		common.RespondError(c, common.CodeBadRequest, "Message is required")
 		return
 	}
 
@@ -1047,39 +993,48 @@ func (h *Handler) PublishMessageToQueue(c *gin.Context) {
 	// convert task
 	taskMessageStr, err := json.Marshal(taskMessage)
 	if err != nil {
-		errorResponse(c, err.Error(), 400)
+		common.RespondError(c, common.CodeBadRequest, err.Error())
 		return
 	}
 
 	msgQueueEngine := engine.GetMessageQueueEngine()
-	err = msgQueueEngine.PublishTask("tasks.RAGFLOW", taskMessageStr)
+	err = msgQueueEngine.PublishTask(common.TaskSubject, taskMessageStr)
 	if err != nil {
-		errorResponse(c, err.Error(), 400)
+		common.RespondError(c, common.CodeBadRequest, err.Error())
 		return
 	}
 
-	success(c, nil, "Publish message successfully")
+	common.RespondSuccess(c, nil, "Publish message successfully")
 }
 
 type PullMessageFromQueueRequest struct {
-	MessageCount int    `json:"message_count" binding:"required"`
+	MessageCount int    `json:"message_count" binding:"required,gt=0"`
 	AckPolicy    string `json:"ack_policy" binding:"required"`
 }
 
 func (h *Handler) PullMessageFromQueue(c *gin.Context) {
 	var req PullMessageFromQueueRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		errorResponse(c, fmt.Sprintf("message count and ack_policy are required, error: %s", err.Error()), 400)
+		common.RespondError(c, common.CodeBadRequest, fmt.Sprintf("Message count error: %s", err.Error()))
+		return
+	}
+	if req.MessageCount > common.MaxManualPullMessages {
+		common.RespondError(c, common.CodeBadRequest, fmt.Sprintf("message count must be between 1 and %d", common.MaxManualPullMessages))
 		return
 	}
 
 	msgQueueEngine := engine.GetMessageQueueEngine()
-	err := msgQueueEngine.InitConsumer("tasks.RAGFLOW")
-	if err != nil {
-		errorResponse(c, err.Error(), 400)
+	if err := msgQueueEngine.InitConsumer(common.TaskSubject); err != nil {
+		common.RespondError(c, common.CodeBadRequest, err.Error())
 		return
 	}
-	messages, err := msgQueueEngine.GetMessages(req.MessageCount)
+	pullCtx, cancel := context.WithTimeout(c.Request.Context(), time.Second)
+	defer cancel()
+	messages, err := msgQueueEngine.PullMessages(pullCtx, req.MessageCount)
+	if err != nil {
+		common.RespondError(c, common.CodeBadRequest, err.Error())
+		return
+	}
 	var result []map[string]string
 	if req.AckPolicy == "ACK" {
 		for _, message := range messages {
@@ -1103,6 +1058,7 @@ func (h *Handler) PullMessageFromQueue(c *gin.Context) {
 				"id":   taskMessage.TaskID,
 				"type": taskMessage.TaskType,
 			}
+			err = message.Nack()
 			if err == nil {
 				resultMessage["nack"] = "true"
 			} else {
@@ -1112,7 +1068,7 @@ func (h *Handler) PullMessageFromQueue(c *gin.Context) {
 		}
 	}
 
-	success(c, result, "Pull messages from queue successfully")
+	common.RespondSuccessList(c, result, "Pull messages from queue successfully")
 }
 
 func (h *Handler) ShowMessageQueue(c *gin.Context) {
@@ -1120,106 +1076,16 @@ func (h *Handler) ShowMessageQueue(c *gin.Context) {
 	msgQueueEngine := engine.GetMessageQueueEngine()
 	result, err := msgQueueEngine.ShowMessageQueue()
 	if err != nil {
-		errorResponse(c, err.Error(), 400)
+		common.RespondError(c, common.CodeBadRequest, err.Error())
 		return
 	}
 
-	success(c, result, "show message queue successfully")
-}
-
-type RemoveIngestionTaskRequest struct {
-	Tasks  []string `json:"tasks"`
-	Email  *string  `json:"email"`
-	Status *string  `json:"status"`
-}
-
-func (h *Handler) RemoveIngestionTasks(c *gin.Context) {
-	var req RemoveIngestionTaskRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		errorResponse(c, "task id is required", 400)
-		return
-	}
-
-	if req.Email == nil && req.Status == nil {
-		tasks, err := h.service.RemoveIngestionTasks(req.Tasks)
-		if err != nil {
-			errorResponse(c, err.Error(), 400)
-			return
-		}
-
-		success(c, tasks, "Remove tasks successfully")
-	} else {
-		tasks, err := h.service.RemoveIngestionTasksByCondition(req.Tasks, req.Email, req.Status)
-		if err != nil {
-			errorResponse(c, err.Error(), 400)
-			return
-		}
-		success(c, tasks, "Remove tasks successfully")
-	}
-}
-
-type StopIngestionTaskRequest struct {
-	Tasks  []string `json:"tasks"`
-	Email  *string  `json:"email"`
-	Status *string  `json:"status"`
-}
-
-func (h *Handler) StopIngestionTasks(c *gin.Context) {
-	var req StopIngestionTaskRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		errorResponse(c, "task id and from is required", 400)
-		return
-	}
-
-	if req.Email == nil && req.Status == nil {
-		tasks, err := h.service.StopIngestionTasks(req.Tasks)
-		if err != nil {
-			errorResponse(c, err.Error(), 400)
-			return
-		}
-		var result []map[string]string
-		for _, task := range tasks {
-			result = append(result, map[string]string{
-				"task_id": task.ID,
-				"status":  task.Status,
-			})
-		}
-
-		success(c, result, "Stop tasks successfully")
-	} else {
-		tasks, err := h.service.StopIngestionTasksByCondition(req.Tasks, req.Email, req.Status)
-		if err != nil {
-			errorResponse(c, err.Error(), 400)
-			return
-		}
-		success(c, tasks, "Stop tasks successfully")
-	}
-}
-
-type ListIngestionTasksRequest struct {
-	Email  *string `json:"email"`
-	Status *string `json:"status"`
-}
-
-// ListIngestionTasks
-func (h *Handler) ListIngestionTasks(c *gin.Context) {
-	var err error
-	var tasks []map[string]interface{}
-	var req ListIngestionTasksRequest
-	if err = c.ShouldBindJSON(&req); err != nil {
-		tasks, err = h.service.ListIngestionTasks()
-	} else {
-		tasks, err = h.service.ListIngestionTasksByCondition(req.Email, req.Status)
-	}
-
-	if err != nil {
-		errorResponse(c, err.Error(), 500)
-	}
-	success(c, tasks, "Get all tasks")
+	common.RespondSuccess(c, result, "show message queue successfully")
 }
 
 func (h *Handler) ListIngestors(c *gin.Context) {
 	serverList := GlobalServerStore.ListInfos()
+	serverList = AppendServiceList(serverList)
 	var ingestorResults []map[string]string
 	now := time.Now()
 	for _, ingestorServer := range serverList {
@@ -1236,7 +1102,7 @@ func (h *Handler) ListIngestors(c *gin.Context) {
 			ingestorResults = append(ingestorResults, ingestorResult)
 		}
 	}
-	success(c, ingestorResults, "Get all tasks")
+	common.RespondSuccessList(c, ingestorResults, "Get all tasks")
 }
 
 type ShutdownIngestorRequest struct {
@@ -1246,7 +1112,7 @@ type ShutdownIngestorRequest struct {
 func (h *Handler) ShutdownIngestor(c *gin.Context) {
 	var req ShutdownIngestorRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		errorResponse(c, "file uri is required", 400)
+		common.RespondError(c, common.CodeBadRequest, "Ingestor ID is required")
 		return
 	}
 
@@ -1257,17 +1123,14 @@ func (h *Handler) ShutdownIngestor(c *gin.Context) {
 	//	AssignedTo: req.IngestorID,
 	//})
 
-	success(c, gin.H{"task_id": taskID, "ingestor_id": req.IngestorID}, "Shutdown ingestor")
+	common.RespondSuccess(c, gin.H{"task_id": taskID, "ingestor_id": req.IngestorID}, "Shutdown ingestor")
 }
 
 // Reports handle heartbeat reports from servers
 func (h *Handler) Reports(c *gin.Context) {
 	var req common.BaseMessage
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"code":    common.CodeBadRequest,
-			"message": "Invalid request body: " + err.Error(),
-		})
+		common.Respond(c, http.StatusBadRequest, common.CodeBadRequest, nil, "Invalid request body: "+err.Error())
 		return
 	}
 
@@ -1278,76 +1141,113 @@ func (h *Handler) Reports(c *gin.Context) {
 
 	// Only process heartbeat messages for now
 	if req.MessageType != common.MessageHeartbeat {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"code":    common.CodeBadRequest,
-			"message": "Unsupported report type: " + string(req.MessageType),
-		})
+		common.Respond(c, http.StatusBadRequest, common.CodeBadRequest, nil, "Unsupported report type: "+string(req.MessageType))
 		return
 	}
 
 	// Handle the heartbeat
-	errCode, message := h.service.HandleHeartbeat(&req)
-	if errCode != common.CodeLicenseValid {
-		responseWithCode(c, message, 500, errCode)
+	errCode, data, message := h.service.HandleHeartbeat(&req)
+	if errCode != common.CodeSuccess {
+		common.RespondError(c, errCode, message)
 		return
 	}
-
-	responseWithCode(c, message, http.StatusOK, errCode)
+	common.RespondSuccess(c, data, message)
 }
 
 func (h *Handler) ListAllModels(c *gin.Context) {
 
-	page := 0
-	if v := c.Query("page"); v != "" {
-		if p, err := strconv.Atoi(v); err == nil && p > 0 {
-			page = p
-		}
-	}
-
-	pageSize := 0
-	if v := c.Query("page_size"); v != "" {
-		if ps, err := strconv.Atoi(v); err == nil && ps > 0 {
-			pageSize = ps
-		}
-	}
-
-	// List models
-	models, err := h.service.ListAllModels(page, pageSize)
+	page, pageSize, err := common.ParsePagination(c.Request.URL.Query())
 	if err != nil {
-		errorResponse(c, err.Error(), 500)
+		common.RespondError(c, common.CodeBadRequest, err.Error())
 		return
 	}
 
-	success(c, models, "")
+	// List models
+	models, err := h.service.modelProviderService.ListAllModels(page, pageSize)
+	if err != nil {
+		common.RespondError(c, common.CodeServerError, err.Error())
+		return
+	}
+
+	common.RespondSuccessList(c, models, "")
 }
 
 func (h *Handler) ShowModel(c *gin.Context) {
 	encodedModelName := c.Param("model_name")
 	if encodedModelName == "" {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"code":    400,
-			"message": "Encoded model name is empty",
-		})
+		common.Respond(c, http.StatusBadRequest, 400, nil, "Encoded model name is empty")
 		return
 	}
 
 	decodedModelName, err := common.DecodeFromBase64(encodedModelName)
 	if err != nil {
-		errorResponse(c, err.Error(), 400)
+		common.RespondError(c, common.CodeBadRequest, err.Error())
 		return
 	}
 	if decodedModelName == "" {
-		errorResponse(c, "Decoded model name is empty", 400)
+		common.RespondError(c, common.CodeBadRequest, "Decoded model name is empty")
 		return
 	}
 
 	// Get model
 	model, err := h.service.GetModelByModelName(decodedModelName)
 	if err != nil {
-		errorResponse(c, err.Error(), 500)
+		common.RespondError(c, common.CodeServerError, err.Error())
 		return
 	}
 
-	success(c, model, "")
+	common.RespondSuccess(c, model, "")
 
+}
+
+func (h *Handler) PingStore(c *gin.Context) {
+	storageImpl := storage.GetStorageFactory().GetStorage()
+	if storageImpl == nil {
+		common.RespondError(c, common.CodeServerError, "storage not initialized")
+		return
+	}
+
+	ctx := c.Request.Context()
+	if storageImpl.Health(ctx) {
+		common.RespondSuccess(c, nil, "success")
+	} else {
+		common.RespondError(c, common.CodeServerError, "storage health check failed")
+	}
+}
+
+func (h *Handler) PingCache(c *gin.Context) {
+	ctx := c.Request.Context()
+	redisClient := kvrocks.Get()
+	if redisClient.Health(ctx) {
+		common.RespondSuccess(c, nil, "success")
+	} else {
+		common.RespondError(c, common.CodeServerError, "cache health check failed")
+	}
+}
+
+func (h *Handler) PingEngine(c *gin.Context) {
+	docEngine := engine.Get()
+	ctx := c.Request.Context()
+	if err := docEngine.Ping(ctx); err != nil {
+		var coded interface {
+			Code() common.ErrorCode
+		}
+		if errors.As(err, &coded) {
+			common.Respond(c, http.StatusServiceUnavailable, coded.Code(), nil, err.Error())
+			return
+		}
+		common.RespondError(c, common.CodeServerError, err.Error())
+		return
+	}
+
+	common.RespondSuccess(c, nil, "success")
+}
+
+func (h *Handler) GetHardwareInfo(c *gin.Context) {
+	hardwareInfo, err := utility.GetHardwareInfo()
+	if err != nil {
+		common.RespondError(c, common.CodeServerError, err.Error())
+		return
+	}
+	common.RespondSuccess(c, hardwareInfo, "SUCCESS")
 }

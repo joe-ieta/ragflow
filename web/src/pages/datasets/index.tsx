@@ -1,10 +1,15 @@
 import { CardContainer } from '@/components/card-container';
+import DuplicateDialog from '@/ee/components/duplicate-dialog';
 import { EmptyCardType } from '@/components/empty/constant';
 import { EmptyAppCard } from '@/components/empty/empty';
 import ListFilterBar from '@/components/list-filter-bar';
+import { PrivilegeManagementDialog } from '@/ee/components/privilege-management/privilege-management-dialog';
 import { RenameDialog } from '@/components/rename-dialog';
 import { Button } from '@/components/ui/button';
 import { RAGFlowPagination } from '@/components/ui/ragflow-pagination';
+import { Spin } from '@/components/ui/spin';
+import { ListDeletionKey } from '@/constants/list-deletion';
+import { useGoToPreviousPageOnEmpty } from '@/hooks/logic-hooks';
 import { useFetchNextKnowledgeListByPage } from '@/hooks/use-knowledge-request';
 import { useQueryClient } from '@tanstack/react-query';
 import { pick } from 'lodash';
@@ -15,8 +20,10 @@ import { useSearchParams } from 'react-router';
 import { DatasetCard } from './dataset-card';
 import { DatasetCreatingDialog } from './dataset-creating-dialog';
 import { useSaveKnowledge } from './hooks';
+import useDuplicateDataset from '@/ee/pages/datasets/use-duplicate-dataset';
 import { useRenameDataset } from './use-rename-dataset';
 import { useSelectOwners } from './use-select-owners';
+import { useShowPrivilegeDialog } from '@/ee/pages/datasets/use-show-privilege-dialog';
 
 export default function Datasets() {
   const { t } = useTranslation();
@@ -35,8 +42,11 @@ export default function Datasets() {
     setPagination,
     handleInputChange,
     searchString,
+    setSearchString,
     filterValue,
+    setFilterValue,
     handleFilterSubmit,
+    loading,
   } = useFetchNextKnowledgeListByPage();
 
   const owners = useSelectOwners();
@@ -50,12 +60,28 @@ export default function Datasets() {
     showDatasetRenameModal,
   } = useRenameDataset();
 
+  const {
+    isModalVisible: datasetDuplicateModalVisible,
+    showModal: showDatasetDuplicateModal,
+    hideModal: hideDatasetDuplicateModal,
+    initialName: initialDatasetDuplicateName,
+    onOk: onDatasetDuplicateOk,
+    loading: datasetDuplicateLoading,
+  } = useDuplicateDataset();
+
   const handlePageChange = useCallback(
     (page: number, pageSize?: number) => {
       setPagination({ page, pageSize });
     },
     [setPagination],
   );
+  useGoToPreviousPageOnEmpty(kbs?.length, loading, {
+    deletionKey: ListDeletionKey.KnowledgeList,
+    searchString,
+    setSearchString,
+    filterValue,
+    setFilterValue,
+  });
   const [searchUrl, setSearchUrl] = useSearchParams();
   const isCreate = searchUrl.get('isCreate') === 'true';
   const queryClient = useQueryClient();
@@ -68,9 +94,23 @@ export default function Datasets() {
     }
   }, [isCreate, showModal, searchUrl, setSearchUrl, queryClient]);
 
+  const {
+    privilegeModal,
+    hidePrivilegeModal,
+    handShowPrivilegeModal,
+    recordWithSourceType,
+  } = useShowPrivilegeDialog();
+
   return (
     <>
-      {kbs?.length || searchString ? (
+      {loading && !kbs?.length ? (
+        <article
+          className="size-full flex items-center justify-center"
+          data-testid="datasets-list"
+        >
+          <Spin size="large" />
+        </article>
+      ) : kbs?.length || searchString ? (
         <article
           className="size-full min-w-0 flex flex-col"
           data-testid="datasets-list"
@@ -100,6 +140,8 @@ export default function Datasets() {
                     dataset={dataset}
                     key={dataset.id}
                     showDatasetRenameModal={showDatasetRenameModal}
+                    showDatasetDuplicateModal={showDatasetDuplicateModal}
+                    showPrivilegeModal={handShowPrivilegeModal(dataset)}
                   />
                 ))}
               </CardContainer>
@@ -146,6 +188,14 @@ export default function Datasets() {
           loading={creatingLoading}
         ></DatasetCreatingDialog>
       )}
+      {datasetDuplicateModalVisible && (
+        <DuplicateDialog
+          hideModal={hideDatasetDuplicateModal}
+          onOk={onDatasetDuplicateOk}
+          initialName={initialDatasetDuplicateName}
+          loading={datasetDuplicateLoading}
+        />
+      )}
       {datasetRenameVisible && (
         <RenameDialog
           hideModal={hideDatasetRenameModal}
@@ -153,6 +203,12 @@ export default function Datasets() {
           initialName={initialDatasetName}
           loading={datasetRenameLoading}
         ></RenameDialog>
+      )}
+      {privilegeModal && (
+        <PrivilegeManagementDialog
+          hideModal={hidePrivilegeModal}
+          initialValues={recordWithSourceType}
+        ></PrivilegeManagementDialog>
       )}
     </>
   );

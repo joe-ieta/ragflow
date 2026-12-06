@@ -21,6 +21,7 @@ import (
 	"ragflow/internal/common"
 	"ragflow/internal/server"
 	"ragflow/internal/service"
+	"ragflow/internal/utility"
 
 	"github.com/gin-gonic/gin"
 )
@@ -72,68 +73,28 @@ func (h *SystemHandler) Healthz(c *gin.Context) {
 // @Accept json
 // @Produce json
 // @Success 200 {object} map[string]interface{}
-// @Router /v1/system/config [get]
+// @Router /api/v1/system/config [get]
 func (h *SystemHandler) GetConfig(c *gin.Context) {
 	config, err := h.systemService.GetConfig()
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"code":    500,
-			"message": "Failed to get system configuration",
-		})
+		common.Respond(c, http.StatusInternalServerError, 500, nil, "Failed to get system configuration")
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"code":    0,
-		"message": "success",
-		"data":    config,
-	})
-}
-
-// GetConfigs get all system configurations
-// @Summary Get All System Configurations
-// @Description Get all system configurations from globalConfig
-// @Tags system
-// @Accept json
-// @Produce json
-// @Success 200 {object} config.Config
-// @Router /v1/system/configs [get]
-func (h *SystemHandler) GetConfigs(c *gin.Context) {
-	cfg := server.GetConfig()
-	if cfg == nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"code":    500,
-			"message": "Configuration not initialized",
-		})
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"code":    0,
-		"message": "success",
-		"data":    cfg,
-	})
+	common.RespondSuccess(c, config, "success")
 }
 
 // GetStatus get RAGFlow status
 func (h *SystemHandler) GetStatus(c *gin.Context) {
-	_, errorCode, errorMessage := GetUser(c)
-	if errorCode != common.CodeSuccess {
-		jsonError(c, errorCode, errorMessage)
-		return
-	}
 
-	status, err := h.systemService.GetStatus()
+	ctx := c.Request.Context()
+	status, err := h.systemService.GetStatus(ctx)
 	if err != nil {
 		jsonInternalError(c, err)
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"code":    common.CodeSuccess,
-		"data":    status,
-		"message": "success",
-	})
+	common.RespondSuccess(c, status, "success")
 }
 
 // GetVersion get RAGFlow version
@@ -148,18 +109,11 @@ func (h *SystemHandler) GetStatus(c *gin.Context) {
 func (h *SystemHandler) GetVersion(c *gin.Context) {
 	version, err := h.systemService.GetVersion()
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"code":    500,
-			"message": "Failed to get version",
-		})
+		common.Respond(c, http.StatusInternalServerError, 500, nil, "Failed to get version")
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"code":    0,
-		"message": "success",
-		"data":    version.Version,
-	})
+	common.RespondSuccess(c, gin.H{"version": version.Version}, "success")
 }
 
 // GetLogLevel returns the current log level. The response uses the
@@ -169,11 +123,7 @@ func (h *SystemHandler) GetVersion(c *gin.Context) {
 // table carried (e.g. "peewee", "pdfminer") were inert for the Go
 // side and are no longer returned.
 func (h *SystemHandler) GetLogLevel(c *gin.Context) {
-	c.JSON(http.StatusOK, gin.H{
-		"code":    0,
-		"message": "success",
-		"data":    gin.H{"level": common.GetLevel()},
-	})
+	common.RespondSuccess(c, gin.H{"level": common.GetLogLevel()}, "success")
 }
 
 // SetLogLevelRequest set log level request. PkgName is accepted for
@@ -197,147 +147,44 @@ type SetLogLevelRequest struct {
 func (h *SystemHandler) SetLogLevel(c *gin.Context) {
 	var req SetLogLevelRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"code":    common.CodeDataError,
-			"message": "pkg_name and level are required",
-		})
+		common.RespondError(c, common.CodeDataError, "pkg_name and level are required")
 		return
 	}
 
-	if err := common.SetLevel(req.Level); err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"code":    common.CodeDataError,
-			"message": "Invalid log level: " + req.Level,
-		})
+	if err := common.SetLogLevel(req.Level); err != nil {
+		common.RespondError(c, common.CodeDataError, "Invalid log level: "+req.Level)
 		return
 	}
 
 	if config := server.GetConfig(); config != nil {
-		config.Log.Level = common.GetLevel()
+		config.SetLogLevel(req.Level)
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"code":    0,
-		"message": "success",
-		"data":    gin.H{"level": req.Level},
-	})
-}
-
-// ListVariables handle list variables
-func (h *SystemHandler) ListVariables(c *gin.Context) {
-	variables, err := h.systemService.ListAllVariables()
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"code":    500,
-			"message": err.Error(),
-		})
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"code":    0,
-		"message": "success",
-		"data":    variables,
-	})
-}
-
-// SetVariableHTTPRequest set variable request
-type SetVariableHTTPRequest struct {
-	VarName  string `json:"var_name" binding:"required"`
-	VarValue string `json:"var_value" binding:"required"`
-}
-
-// SetVariable handle set variable
-// Python logic: update or create a system setting with the given name and value
-func (h *SystemHandler) SetVariable(c *gin.Context) {
-	var req SetVariableHTTPRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"code":    400,
-			"message": "Var name is required",
-		})
-		return
-	}
-
-	if req.VarName == "" {
-		c.JSON(http.StatusOK, gin.H{
-			"code":    400,
-			"message": "Var name is required",
-		})
-		return
-	}
-
-	if req.VarValue == "" {
-		c.JSON(http.StatusOK, gin.H{
-			"code":    400,
-			"message": "Var value is required",
-		})
-		return
-	}
-
-	if err := h.systemService.SetVariable(req.VarName, req.VarValue); err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"code":    500,
-			"message": err.Error(),
-		})
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"code":    0,
-		"message": "SUCCESS",
-	})
-}
-
-func (h *SystemHandler) ShowVariable(c *gin.Context) {
-	encodedVarName := c.Param("var_name")
-
-	varName, err := common.DecodeFromBase64(encodedVarName)
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"code":    400,
-			"message": err.Error(),
-		})
-		return
-	}
-	if varName == "" {
-		c.JSON(http.StatusOK, gin.H{
-			"code":    400,
-			"message": "Var name is required",
-		})
-		return
-	}
-
-	variable, err := h.systemService.ShowVariable(varName)
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"code":    500,
-			"message": err.Error(),
-		})
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"code":    0,
-		"message": "SUCCESS",
-		"data":    variable,
-	})
+	common.RespondSuccess(c, gin.H{"level": req.Level}, "SUCCESS")
 }
 
 // ListEnvironments handle list environments
 func (h *SystemHandler) ListEnvironments(c *gin.Context) {
 	environments, err := h.systemService.ListEnvironments()
 	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"code":    500,
-			"message": err.Error(),
-		})
+		common.RespondError(c, common.CodeServerError, err.Error())
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"code":    0,
-		"message": "success",
-		"data":    environments,
-	})
+	common.RespondSuccessList(c, environments, "SUCCESS")
+}
+
+// Language returns the backend runtime language so the front end can
+// choose the appropriate code path (Go vs Python).
+func (h *SystemHandler) Language(c *gin.Context) {
+	common.RespondSuccess(c, map[string]string{"language": "go"}, "success")
+}
+
+func (h *SystemHandler) GetHardwareInfo(c *gin.Context) {
+	hardwareInfo, err := utility.GetHardwareInfo()
+	if err != nil {
+		common.RespondError(c, common.CodeServerError, err.Error())
+		return
+	}
+	common.RespondSuccess(c, hardwareInfo, "SUCCESS")
 }

@@ -1,4 +1,21 @@
+/*
+ *  Copyright 2026 The InfiniFlow Authors. All Rights Reserved.
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ */
+
 import { AgentCategory, AgentQuery } from '@/constants/agent';
+import { AgentListItemType } from '@/interfaces/database/agent';
 import { NavigateToDataflowResultProps } from '@/pages/dataflow-result/interface';
 import { Routes } from '@/routes';
 import { useCallback } from 'react';
@@ -57,6 +74,20 @@ export const useNavigatePage = () => {
     [navigate],
   );
 
+  const navigateToDatasetSetting = useCallback(
+    (id: string) => {
+      navigate(`${Routes.DatasetBase}${Routes.DataSetSetting}/${id}`);
+    },
+    [navigate],
+  );
+
+  const navigateToCompilation = useCallback(
+    (id: string) => () => {
+      navigate(`${Routes.DatasetBase}${Routes.Compilation}/${id}`);
+    },
+    [navigate],
+  );
+
   const navigateToHome = useCallback(() => {
     navigate(Routes.Root);
   }, [navigate]);
@@ -80,9 +111,19 @@ export const useNavigatePage = () => {
     [navigate],
   );
 
-  const navigateToAgents = useCallback(() => {
-    navigate(Routes.Agents);
-  }, [navigate]);
+  // The agents list selects its tab from the canvas_category query param, so
+  // callers back on a canvas page pass their own category to land on the
+  // matching tab instead of the default workflow tab.
+  const navigateToAgents = useCallback(
+    (canvasCategory?: AgentCategory) => {
+      navigate(
+        canvasCategory
+          ? `${Routes.Agents}?${AgentQuery.CanvasCategory}=${canvasCategory}`
+          : Routes.Agents,
+      );
+    },
+    [navigate],
+  );
 
   const navigateToAgentList = useCallback(() => {
     navigate(Routes.AgentList);
@@ -91,6 +132,18 @@ export const useNavigatePage = () => {
   const navigateToAgent = useCallback(
     (id: string, category?: AgentCategory) => () => {
       navigate(`${Routes.Agent}/${id}?${AgentQuery.Category}=${category}`);
+    },
+    [navigate],
+  );
+
+  // Built-in pipelines open on the dedicated read-only canvas, not on the
+  // editing canvas. The dataflow_canvas category query keeps the pipeline
+  // rendering semantics (handle topology, node forms) identical to editing.
+  const navigateToBuiltinPipeline = useCallback(
+    (id: string) => () => {
+      navigate(
+        `${Routes.Pipeline}/${id}?${AgentQuery.Category}=${AgentCategory.DataflowCanvas}`,
+      );
     },
     [navigate],
   );
@@ -109,9 +162,29 @@ export const useNavigatePage = () => {
     [navigate],
   );
 
-  const navigateToAgentTemplates = useCallback(() => {
-    navigate(Routes.AgentTemplates);
-  }, [navigate]);
+  const navigateToAgentTemplates = useCallback(
+    (canvasCategory: string) => {
+      const params = new URLSearchParams({
+        [AgentQuery.CanvasCategory]: canvasCategory,
+      });
+      navigate(`${Routes.AgentTemplates}?${params.toString()}`);
+    },
+    [navigate],
+  );
+
+  const navigateToCompilationEditor = useCallback(
+    (id?: string) => {
+      const params = new URLSearchParams({
+        source: 'agents',
+        [AgentQuery.CanvasCategory]: AgentListItemType.CompilationTemplateGroup,
+      });
+      const path = id
+        ? `${Routes.CompilationTemplatesEditNext}/${id}`
+        : Routes.CompilationTemplatesEditNext;
+      navigate(`${path}?${params.toString()}`);
+    },
+    [navigate],
+  );
 
   const navigateToSearchList = useCallback(() => {
     navigate(Routes.Searches);
@@ -186,7 +259,11 @@ export const useNavigatePage = () => {
       const params: string[] = [];
       Object.keys(props).forEach((key) => {
         if (props[key as keyof typeof props]) {
-          params.push(`${key}=${props[key as keyof typeof props]}`);
+          // Values may contain characters like `&`, `=` or `#` (e.g. file
+          // names), which would corrupt the query string without encoding.
+          params.push(
+            `${key}=${encodeURIComponent(props[key as keyof typeof props] as string)}`,
+          );
         }
       });
       navigate(
@@ -217,6 +294,8 @@ export const useNavigatePage = () => {
     navigateToAgentExplore,
     navigateToAgentLogs,
     navigateToAgentTemplates,
+    navigateToCompilationEditor,
+    navigateToBuiltinPipeline,
     navigateToSearchList,
     navigateToSearch,
     navigateToFiles,
@@ -224,6 +303,8 @@ export const useNavigatePage = () => {
     navigateToOldProfile,
     navigateToDataflowResult,
     navigateToDataFile,
+    navigateToDatasetSetting,
+    navigateToCompilation,
     navigateToDataSourceDetail,
     navigateToMemory,
     navigateToMemoryList,

@@ -14,7 +14,7 @@ import {
 import { BeginFormSchemaType } from '../../form/begin-form/schema';
 import { useBuildWebhookUrl } from '../../hooks/use-build-webhook-url';
 import { useIsPipeline } from '../../hooks/use-is-pipeline';
-import OperatorIcon from '../../operator-icon';
+import OperatorIcon from '@/components/operator-icon';
 import { LabelCard } from './card';
 import { CommonHandle } from './handle';
 import { RightHandleStyle } from './handle-icon';
@@ -61,7 +61,7 @@ function InnerBeginNode({
       )}
       {isWebhookMode ? (
         <LabelCard className="mt-2 flex gap-1 items-center">
-          <span className="font-bold">URL</span>
+          <span className="font-bold">{t('flow.webhook.endpoint')}</span>
           <span className="flex-1 truncate">{url}</span>
         </LabelCard>
       ) : (

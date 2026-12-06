@@ -17,176 +17,113 @@
 package admin
 
 import (
+	"context"
 	"crypto/rand"
-	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
+	"net"
+	"net/url"
 	"os"
+	"path/filepath"
+	"ragflow/internal/agent/sandbox"
 	"ragflow/internal/common"
 	"ragflow/internal/dao"
 	"ragflow/internal/engine"
+	"ragflow/internal/engine/clickhouse"
 	"ragflow/internal/engine/elasticsearch"
-	"ragflow/internal/engine/redis"
+	"ragflow/internal/engine/kvrocks"
 	"ragflow/internal/entity"
 	modelModule "ragflow/internal/entity/models"
 	"ragflow/internal/server"
+	servicepkg "ragflow/internal/service"
+	"ragflow/internal/storage"
 	"ragflow/internal/utility"
 	"regexp"
-	"strconv"
+	"strings"
 	"time"
 
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 )
 
 // Service admin service layer
 type Service struct {
-	userDAO             *dao.UserDAO
-	licenseDAO          *dao.LicenseDAO
-	timeRecordDAO       *dao.TimeRecordDAO
-	systemSettingsDAO   *dao.SystemSettingsDAO
-	tenantDAO           *dao.TenantDAO
-	userTenantDAO       *dao.UserTenantDAO
-	tenantLLMDAO        *dao.TenantLLMDAO
-	fileDAO             *dao.FileDAO
-	documentDAO         *dao.DocumentDAO
-	taskDAO             *dao.TaskDAO
-	kbDAO               *dao.KnowledgebaseDAO
-	canvasDAO           *dao.UserCanvasDAO
-	chatDAO             *dao.ChatDAO
-	chatSessionDAO      *dao.ChatSessionDAO
-	apiTokenDAO         *dao.APITokenDAO
-	api4ConvDAO         *dao.API4ConversationDAO
-	llmDAO              *dao.LLMDAO
-	ingestionTaskDAO    *dao.IngestionTaskDAO
-	ingestionTaskLogDao *dao.IngestionTaskLogDAO
+	userDAO              *dao.UserDAO
+	licenseDAO           *dao.LicenseDAO
+	timeRecordDAO        *dao.TimeRecordDAO
+	systemSettingsDAO    *dao.SystemSettingsDAO
+	tenantDAO            *dao.TenantDAO
+	userTenantDAO        *dao.UserTenantDAO
+	fileDAO              *dao.FileDAO
+	documentDAO          *dao.DocumentDAO
+	taskDAO              *dao.TaskDAO
+	kbDAO                *dao.KnowledgebaseDAO
+	canvasDAO            *dao.UserCanvasDAO
+	chatDAO              *dao.ChatDAO
+	chatSessionDAO       *dao.ChatSessionDAO
+	apiTokenDAO          *dao.APITokenDAO
+	api4ConvDAO          *dao.API4ConversationDAO
+	llmDAO               *dao.LLMDAO
+	ingestionTaskDAO     *dao.IngestionTaskDAO
+	ingestionTaskLogDao  *dao.IngestionTaskLogDAO
+	ingestionTaskSvc     *servicepkg.IngestionTaskService
+	modelProviderService *servicepkg.ModelProviderService
+
+	BillingProductDAO      *dao.BillingProductDAO
+	BillingSubscriptionDAO *dao.BillingSubscriptionDAO
+	MemoryDAO              *dao.MemoryDAO
+	SearchDAO              *dao.SearchDAO
+	deleteEngine           engine.DocEngine
+	deleteStorage          storage.Storage
 }
 
 // NewService create admin service
 func NewService() *Service {
 	return &Service{
-		userDAO:             dao.NewUserDAO(),
-		licenseDAO:          dao.NewLicenseDAO(),
-		timeRecordDAO:       dao.NewTimeRecordDAO(),
-		systemSettingsDAO:   dao.NewSystemSettingsDAO(),
-		tenantDAO:           dao.NewTenantDAO(),
-		userTenantDAO:       dao.NewUserTenantDAO(),
-		tenantLLMDAO:        dao.NewTenantLLMDAO(),
-		fileDAO:             dao.NewFileDAO(),
-		documentDAO:         dao.NewDocumentDAO(),
-		taskDAO:             dao.NewTaskDAO(),
-		kbDAO:               dao.NewKnowledgebaseDAO(),
-		canvasDAO:           dao.NewUserCanvasDAO(),
-		chatDAO:             dao.NewChatDAO(),
-		chatSessionDAO:      dao.NewChatSessionDAO(),
-		apiTokenDAO:         dao.NewAPITokenDAO(),
-		api4ConvDAO:         dao.NewAPI4ConversationDAO(),
-		llmDAO:              dao.NewLLMDAO(),
-		ingestionTaskDAO:    dao.NewIngestionTaskDAO(),
-		ingestionTaskLogDao: dao.NewIngestionTaskLogDAO(),
+		userDAO:              dao.NewUserDAO(),
+		licenseDAO:           dao.NewLicenseDAO(),
+		timeRecordDAO:        dao.NewTimeRecordDAO(),
+		systemSettingsDAO:    dao.NewSystemSettingsDAO(),
+		tenantDAO:            dao.NewTenantDAO(),
+		userTenantDAO:        dao.NewUserTenantDAO(),
+		fileDAO:              dao.NewFileDAO(),
+		documentDAO:          dao.NewDocumentDAO(),
+		taskDAO:              dao.NewTaskDAO(),
+		kbDAO:                dao.NewKnowledgebaseDAO(),
+		canvasDAO:            dao.NewUserCanvasDAO(),
+		chatDAO:              dao.NewChatDAO(),
+		chatSessionDAO:       dao.NewChatSessionDAO(),
+		apiTokenDAO:          dao.NewAPITokenDAO(),
+		api4ConvDAO:          dao.NewAPI4ConversationDAO(),
+		llmDAO:               dao.NewLLMDAO(),
+		ingestionTaskDAO:     dao.NewIngestionTaskDAO(),
+		ingestionTaskLogDao:  dao.NewIngestionTaskLogDAO(),
+		ingestionTaskSvc:     servicepkg.NewIngestionTaskService(),
+		modelProviderService: servicepkg.NewModelProviderService(),
+
+		BillingProductDAO:      dao.NewBillingProductDAO(),
+		BillingSubscriptionDAO: dao.NewBillingSubscriptionDAO(),
+		MemoryDAO:              dao.NewMemoryDAO(),
+		SearchDAO:              dao.NewSearchDAO(),
 	}
 }
 
 // Logout user logout
-func (s *Service) Logout(user interface{}) error {
+func (s *Service) Logout(ctx context.Context, user interface{}) error {
 	// Invalidate token by setting it to INVALID_ prefix
 	if u, ok := user.(*entity.User); ok {
 		invalidToken := "INVALID_" + generateRandomHex(16)
-		return s.userDAO.UpdateAccessToken(u, invalidToken)
+		return s.userDAO.UpdateAccessToken(ctx, dao.DB, u, invalidToken)
 	}
 	return nil
 }
 
-// ListTasks
-func (s *Service) ListIngestionTasks() ([]map[string]interface{}, error) {
-
-	ingestionTasks, err := s.ingestionTaskDAO.GetAllTasks(0, 0)
-	if err != nil {
-		return nil, err
-	}
-
-	showTasks := []map[string]interface{}{}
-	for _, task := range ingestionTasks {
-		var user *entity.User
-		user, err = s.userDAO.GetByTenantID(task.UserID)
-		if err != nil {
-			return nil, err
-		}
-		//var document *entity.Document
-		//document, err = s.documentDAO.GetByID(task.DocumentID)
-		//if err != nil {
-		//	return nil, err
-		//}
-
-		var showTask map[string]interface{}
-		var latestLog *entity.IngestionTaskLog
-		latestLog, err = s.ingestionTaskLogDao.LatestLogByTaskID(task.ID)
-		showTask = map[string]interface{}{
-			"id":          task.ID,
-			"user_id":     task.UserID,
-			"user":        user.Email,
-			"document_id": task.DocumentID,
-			"status":      task.Status,
-		}
-		if err == nil {
-			showTask = map[string]interface{}{
-				"id":          task.ID,
-				"user_id":     task.UserID,
-				"user":        user.Email,
-				"document_id": task.DocumentID,
-				"status":      task.Status,
-				"step":        int(latestLog.Checkpoint["current_step"].(float64)),
-			}
-		}
-
-		showTasks = append(showTasks, showTask)
-	}
-	return showTasks, nil
-}
-
-func (s *Service) RemoveIngestionTasks(tasks []string) ([]map[string]string, error) {
-	var deletedTasks []map[string]string
-	for _, taskID := range tasks {
-		taskRecord := map[string]string{
-			"task_id": taskID,
-		}
-		_, err := s.ingestionTaskDAO.RemoveByAPIServerOrAdminServer(taskID, nil)
-		if err != nil {
-			taskRecord["remove"] = fmt.Sprintf("fail: %s", err.Error())
-		} else {
-			taskRecord["remove"] = "success"
-		}
-		deletedTasks = append(deletedTasks, taskRecord)
-	}
-	return deletedTasks, nil
-}
-
-func (s *Service) StopIngestionTasks(tasks []string) ([]*entity.IngestionTask, error) {
-	var taskResponses []*entity.IngestionTask
-	for _, taskID := range tasks {
-		task, err := s.ingestionTaskDAO.SetStoppingByAPIServer(taskID)
-		if err != nil {
-			return nil, err
-		}
-
-		if task.Status == common.STOPPING {
-			msgQueueEngine := engine.GetMessageQueueEngine()
-			err = msgQueueEngine.PublishTask("tasks.RAGFLOW", []byte(task.ID))
-			if err != nil {
-				return nil, err
-			}
-		}
-
-		taskResponses = append(taskResponses, task)
-	}
-	return taskResponses, nil
-}
-
 // GetUserByToken get user by access token
-func (s *Service) GetUserByToken(token string) (*entity.User, error) {
-	user, err := s.userDAO.GetByAccessToken(token)
+func (s *Service) GetUserByToken(ctx context.Context, token string) (*entity.User, error) {
+	user, err := s.userDAO.GetByAccessToken(ctx, dao.DB, token)
 	if err != nil {
 		return nil, common.ErrInvalidToken
 	}
@@ -209,26 +146,6 @@ func generateRandomHex(n int) string {
 	return hex.EncodeToString(bytes)
 }
 
-// ListUsers list all users
-func (s *Service) ListUsers(page, pageSize int) ([]map[string]interface{}, error) {
-	users, _, err := s.userDAO.List(page*pageSize, pageSize)
-	if err != nil {
-		return nil, err
-	}
-
-	result := make([]map[string]interface{}, 0, len(users))
-	for _, user := range users {
-		result = append(result, map[string]interface{}{
-			"email":        user.Email,
-			"nickname":     user.Nickname,
-			"create_date":  user.CreateTime,
-			"is_active":    user.IsActive,
-			"is_superuser": user.IsSuperuser,
-		})
-	}
-	return result, nil
-}
-
 // CreateUser create a new user
 // Parameters:
 //   - username: email address of the user
@@ -238,15 +155,15 @@ func (s *Service) ListUsers(page, pageSize int) ([]map[string]interface{}, error
 // Returns:
 //   - map[string]interface{}: user information without password
 //   - error: error message
-func (s *Service) CreateUser(username, password, role string) (map[string]interface{}, error) {
+func (s *Service) CreateUser(ctx context.Context, username, password, role string) (map[string]interface{}, error) {
 	emailRegex := regexp.MustCompile(`^[\w\._-]+@([\w_-]+\.)+[\w-]{2,}$`)
 	if !emailRegex.MatchString(username) {
-		return nil, fmt.Errorf("Invalid email address: %s!", username)
+		return nil, fmt.Errorf("invalid email address: %s", username)
 	}
 
-	existUser, _ := s.userDAO.GetByEmail(username)
+	existUser, _ := s.userDAO.GetByEmail(ctx, dao.DB, username)
 	if existUser != nil {
-		return nil, fmt.Errorf("User '%s' already exists", username)
+		return nil, fmt.Errorf("user '%s' already exists", username)
 	}
 
 	decryptedPassword, err := common.DecryptPassword(password)
@@ -259,8 +176,8 @@ func (s *Service) CreateUser(username, password, role string) (map[string]interf
 		return nil, fmt.Errorf("failed to hash password: %w", err)
 	}
 
-	userID := utility.GenerateToken()
-	accessToken := utility.GenerateToken()
+	userID := common.GenerateToken()
+	accessToken := common.GenerateToken()
 	status := "1"
 	loginChannel := "password"
 	isSuperuser := role == "admin"
@@ -293,46 +210,51 @@ func (s *Service) CreateUser(username, password, role string) (map[string]interf
 	}
 
 	// 1. Create user
-	if err := tx.Create(user).Error; err != nil {
+	if err = tx.Create(user).Error; err != nil {
 		rollbackTx()
 		return nil, fmt.Errorf("failed to create user: %w", err)
 	}
 
 	// 2. Create tenant (tenant_id = user_id)
 	// tenant name = nickname + "'s Kingdom" (same as Python)
-	tenantName := user.Nickname + "'s Kingdom"
+	tenantName := utility.TruncateRunes(user.Nickname+"'s Kingdom", common.TenantNameLimit)
 
 	// Get default model IDs from config
 	cfg := server.GetConfig()
-	chatMdl := ""
-	embdMdl := ""
-	asrMdl := ""
-	img2txtMdl := ""
-	rerankMdl := ""
-	parserIDs := "naive:General,qa:Q&A,resume:Resume,manual:Manual,table:Table,paper:Paper,book:Book,laws:Laws,presentation:Presentation,picture:Picture,one:One,audio:Audio,email:Email,tag:Tag"
+	chatModel := ""
+	embeddingModel := ""
+	asrModel := ""
+	vlmModel := ""
+	rerankModel := ""
+	var ttsModel *string = nil
+	var ocrModel *string = nil
+	parserIDs := "naive:General,qa:Q&A,manual:Manual,table:Table,paper:Paper,book:Book,laws:Laws,presentation:Presentation,picture:Picture,one:One,audio:Audio,email:Email"
 
 	if cfg != nil {
-		chatMdl = cfg.UserDefaultLLM.DefaultModels.ChatModel.Name
-		embdMdl = cfg.UserDefaultLLM.DefaultModels.EmbeddingModel.Name
-		asrMdl = cfg.UserDefaultLLM.DefaultModels.ASRModel.Name
-		img2txtMdl = cfg.UserDefaultLLM.DefaultModels.Image2TextModel.Name
-		rerankMdl = cfg.UserDefaultLLM.DefaultModels.RerankModel.Name
+		chatModel = cfg.GetDefaultChatModel().Name
+		embeddingModel = cfg.GetDefaultEmbeddingModel().Name
+		asrModel = cfg.GetDefaultASRModel().Name
+		vlmModel = cfg.GetDefaultVisionModel().Name
+		rerankModel = cfg.GetDefaultRerankModel().Name
+		ttsModelStr := cfg.GetDefaultTTSModel().Name
+		ttsModel = &ttsModelStr
+		ocrModelStr := cfg.GetDefaultOCRModel().Name
+		ocrModel = &ocrModelStr
 	}
 
 	tenantStatus := "1"
 	tenant := &entity.Tenant{
 		ID:        userID,
 		Name:      &tenantName,
-		LLMID:     chatMdl,
-		EmbdID:    embdMdl,
-		ASRID:     asrMdl,
-		Img2TxtID: img2txtMdl,
-		RerankID:  rerankMdl,
 		ParserIDs: parserIDs,
 		Credit:    512,
 		Status:    &tenantStatus,
 	}
-	if err := tx.Create(tenant).Error; err != nil {
+	if err = dao.ApplyDefaultTenantInviteEnabled(ctx, tx, tenant); err != nil {
+		rollbackTx()
+		return nil, fmt.Errorf("failed to initialize tenant invitation setting: %w", err)
+	}
+	if err = dao.NewTenantDAO().Create(ctx, tx, tenant); err != nil {
 		rollbackTx()
 		return nil, fmt.Errorf("failed to create tenant: %w", err)
 	}
@@ -340,36 +262,32 @@ func (s *Service) CreateUser(username, password, role string) (map[string]interf
 	// 3. Create user-tenant relation
 	userTenantStatus := "1"
 	userTenant := &entity.UserTenant{
-		ID:        utility.GenerateToken(),
+		ID:        common.GenerateToken(),
 		UserID:    userID,
 		TenantID:  userID,
 		Role:      "owner",
 		InvitedBy: userID,
 		Status:    &userTenantStatus,
+		LLMID:     chatModel,
+		EmbdID:    embeddingModel,
+		ASRID:     asrModel,
+		Img2TxtID: vlmModel,
+		RerankID:  rerankModel,
+		TTSID:     ttsModel,
+		OCRID:     ocrModel,
 	}
-	if err := tx.Create(userTenant).Error; err != nil {
+	if err = tx.Create(userTenant).Error; err != nil {
 		rollbackTx()
 		return nil, fmt.Errorf("failed to create user-tenant relation: %w", err)
 	}
 
-	// 4. Create tenant LLM configurations
-	tenantLLMs, err := s.getInitTenantLLM(userID)
-	if err != nil {
-		common.Warn("failed to get init tenant LLM configs", zap.Error(err))
-		// Continue without LLM configs - not a critical error
-	} else if len(tenantLLMs) > 0 {
-		if err := tx.Create(&tenantLLMs).Error; err != nil {
-			common.Warn("failed to create tenant LLM configs", zap.Error(err))
-			// Continue without LLM configs - not a critical error
-		}
-	}
-
-	// 5. Create root file folder
-	fileID := utility.GenerateToken()
+	// 4. Create root file folder
+	fileID := common.GenerateToken()
 	fileLocation := ""
 	file := &entity.File{
 		ID:        fileID,
 		ParentID:  fileID,
+		UserID:    userID,
 		TenantID:  userID,
 		CreatedBy: userID,
 		Name:      "/",
@@ -377,13 +295,13 @@ func (s *Service) CreateUser(username, password, role string) (map[string]interf
 		Size:      0,
 		Location:  &fileLocation,
 	}
-	if err := tx.Create(file).Error; err != nil {
+	if err = tx.Create(file).Error; err != nil {
 		rollbackTx()
 		return nil, fmt.Errorf("failed to create root file folder: %w", err)
 	}
 
 	// Commit transaction
-	if err := tx.Commit().Error; err != nil {
+	if err = tx.Commit().Error; err != nil {
 		return nil, fmt.Errorf("failed to commit transaction: %w", err)
 	}
 
@@ -399,154 +317,34 @@ func (s *Service) CreateUser(username, password, role string) (map[string]interf
 	}, nil
 }
 
-// getInitTenantLLM gets initial tenant LLM configurations
-// This matches Python's get_init_tenant_llm function
-func (s *Service) getInitTenantLLM(userID string) ([]*entity.TenantLLM, error) {
-	cfg := server.GetConfig()
-	if cfg == nil {
-		return nil, fmt.Errorf("config not initialized")
-	}
-
-	var tenantLLMs []*entity.TenantLLM
-
-	// Get model configs from configuration
-	modelConfigs := []server.ModelConfig{
-		cfg.UserDefaultLLM.DefaultModels.ChatModel,
-		cfg.UserDefaultLLM.DefaultModels.EmbeddingModel,
-		cfg.UserDefaultLLM.DefaultModels.RerankModel,
-		cfg.UserDefaultLLM.DefaultModels.ASRModel,
-		cfg.UserDefaultLLM.DefaultModels.Image2TextModel,
-	}
-
-	// Track seen factories to avoid duplicates
-	seenFactories := make(map[string]bool)
-	var uniqueFactories []server.ModelConfig
-
-	for _, mc := range modelConfigs {
-		if mc.Factory == "" {
-			continue
-		}
-		if !seenFactories[mc.Factory] {
-			seenFactories[mc.Factory] = true
-			uniqueFactories = append(uniqueFactories, mc)
-		}
-	}
-
-	// Get LLMs for each unique factory
-	for _, factoryConfig := range uniqueFactories {
-		llms, err := s.llmDAO.GetByFactory(factoryConfig.Factory)
-		if err != nil {
-			common.Warn("failed to get LLMs for factory", zap.String("factory", factoryConfig.Factory), zap.Error(err))
-			continue
-		}
-
-		for _, llm := range llms {
-			// Determine API key and base URL based on model type
-			var apiKey, apiBase string
-			switch llm.ModelType {
-			case string(entity.ModelTypeChat):
-				apiKey = factoryConfig.APIKey
-				apiBase = factoryConfig.BaseURL
-			case string(entity.ModelTypeEmbedding):
-				apiKey = cfg.UserDefaultLLM.DefaultModels.EmbeddingModel.APIKey
-				apiBase = cfg.UserDefaultLLM.DefaultModels.EmbeddingModel.BaseURL
-				if apiKey == "" {
-					apiKey = factoryConfig.APIKey
-				}
-				if apiBase == "" {
-					apiBase = factoryConfig.BaseURL
-				}
-			case string(entity.ModelTypeRerank):
-				apiKey = cfg.UserDefaultLLM.DefaultModels.RerankModel.APIKey
-				apiBase = cfg.UserDefaultLLM.DefaultModels.RerankModel.BaseURL
-				if apiKey == "" {
-					apiKey = factoryConfig.APIKey
-				}
-				if apiBase == "" {
-					apiBase = factoryConfig.BaseURL
-				}
-			case string(entity.ModelTypeSpeech2Text):
-				apiKey = cfg.UserDefaultLLM.DefaultModels.ASRModel.APIKey
-				apiBase = cfg.UserDefaultLLM.DefaultModels.ASRModel.BaseURL
-				if apiKey == "" {
-					apiKey = factoryConfig.APIKey
-				}
-				if apiBase == "" {
-					apiBase = factoryConfig.BaseURL
-				}
-			case string(entity.ModelTypeImage2Text):
-				apiKey = cfg.UserDefaultLLM.DefaultModels.Image2TextModel.APIKey
-				apiBase = cfg.UserDefaultLLM.DefaultModels.Image2TextModel.BaseURL
-				if apiKey == "" {
-					apiKey = factoryConfig.APIKey
-				}
-				if apiBase == "" {
-					apiBase = factoryConfig.BaseURL
-				}
-			default:
-				apiKey = factoryConfig.APIKey
-				apiBase = factoryConfig.BaseURL
-			}
-
-			maxTokens := int64(8192)
-			if llm.MaxTokens > 0 {
-				maxTokens = llm.MaxTokens
-			}
-
-			llmName := llm.LLMName
-			modelType := llm.ModelType
-			tenantLLM := &entity.TenantLLM{
-				TenantID:   userID,
-				LLMFactory: factoryConfig.Factory,
-				LLMName:    &llmName,
-				ModelType:  &modelType,
-				APIKey:     &apiKey,
-				APIBase:    &apiBase,
-				MaxTokens:  maxTokens,
-				Status:     "1",
-			}
-			tenantLLMs = append(tenantLLMs, tenantLLM)
-		}
-	}
-
-	// Remove duplicates based on (tenant_id, llm_factory, llm_name)
-	seen := make(map[string]bool)
-	var uniqueLLMs []*entity.TenantLLM
-	for _, tllm := range tenantLLMs {
-		key := fmt.Sprintf("%s|%s|%s", tllm.TenantID, tllm.LLMFactory, *tllm.LLMName)
-		if !seen[key] {
-			seen[key] = true
-			uniqueLLMs = append(uniqueLLMs, tllm)
-		}
-	}
-
-	return uniqueLLMs, nil
-}
-
 // GetUserDetails get user details
-func (s *Service) GetUserDetails(username string) (map[string]interface{}, error) {
-	// Query user by email/username
-	var user entity.User
-	err := dao.DB.Where("email = ?", username).First(&user).Error
+func (s *Service) GetUserDetails(ctx context.Context, username string) (map[string]interface{}, error) {
+	user, err := s.userDAO.GetByEmail(ctx, dao.DB, username)
 	if err != nil {
-		return nil, common.ErrUserNotFound
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, common.ErrUserNotFound
+		}
+		return nil, fmt.Errorf("failed to get user: %w", err)
 	}
 
 	return map[string]interface{}{
-		"id":           user.ID,
-		"email":        user.Email,
-		"nickname":     user.Nickname,
-		"is_active":    user.IsActive,
-		"is_superuser": user.IsSuperuser,
-		"create_time":  user.CreateTime,
-		"update_time":  user.UpdateTime,
+		"avatar":          user.Avatar,
+		"email":           user.Email,
+		"language":        user.Language,
+		"last_login_time": user.LastLoginTime,
+		"is_active":       user.IsActive,
+		"is_anonymous":    user.IsAnonymous,
+		"login_channel":   user.LoginChannel,
+		"status":          user.Status,
+		"is_superuser":    user.IsSuperuser,
+		"create_date":     user.CreateDate,
+		"update_date":     user.UpdateDate,
 	}, nil
 }
 
-// DeleteUserResult
+// DeleteUserResult result of delete user operation
 type DeleteUserResult struct {
 	Username        string   `json:"username"`
-	TenantLLMCount  int      `json:"tenant_llm_count"`
 	LangfuseCount   int      `json:"langfuse_count"`
 	MetadataTable   string   `json:"metadata_table"`
 	TenantCount     int      `json:"tenant_count"`
@@ -562,193 +360,32 @@ type DeleteUserResult struct {
 // Returns:
 //   - *DeleteUserResult
 //   - error: error message
-func (s *Service) DeleteUser(username string) (*DeleteUserResult, error) {
-	result := &DeleteUserResult{
-		Username:       username,
-		DeletedDetails: []string{fmt.Sprintf("Drop user: %s", username)},
+func (s *Service) DeleteUser(ctx context.Context, username string) (*DeleteUserResult, error) {
+	userList, err := s.userDAO.ListByEmail(ctx, dao.DB, username)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get user: %w", err)
 	}
-	userList, err := s.userDAO.ListByEmail(username)
-	if err != nil || len(userList) == 0 {
-		return nil, fmt.Errorf("User '%s' not found", username)
+	if len(userList) == 0 {
+		return nil, fmt.Errorf("user '%s' not found", username)
 	}
 
 	if len(userList) > 1 {
-		return nil, fmt.Errorf("Exist more than 1 user: %s!", username)
+		return nil, fmt.Errorf("exist more than 1 user: %s", username)
 	}
 
 	user := userList[0]
 
 	// Check if user is active - cannot delete active users
 	if user.IsActive == "1" {
-		return nil, fmt.Errorf("User '%s' is active and can't be deleted. Please deactivate the user first", username)
+		return nil, fmt.Errorf("user '%s' is active and can't be deleted. Please deactivate the user first", username)
 	}
 
 	// Check if user is superuser - cannot delete admin accounts
 	if user.IsSuperuser != nil && *user.IsSuperuser {
-		return nil, fmt.Errorf("Cannot delete admin account")
+		return nil, fmt.Errorf("user '%s' is admin account and cannot be deleted", username)
 	}
 
-	// Get user-tenant relations
-	tenants, err := s.userTenantDAO.GetByUserIDAll(user.ID)
-	if err != nil {
-		common.Warn("failed to get user-tenant relations", zap.Error(err))
-	}
-
-	// Find owned tenant (role = "owner")
-	var ownedTenantID string
-	for _, t := range tenants {
-		if t.Role == "owner" {
-			ownedTenantID = t.TenantID
-			break
-		}
-	}
-
-	// Start transaction for cascade delete
-	tx := dao.DB.Begin()
-	if tx.Error != nil {
-		return nil, fmt.Errorf("failed to begin transaction: %w", tx.Error)
-	}
-
-	// Rollback helper function
-	rollbackTx := func() {
-		if rbErr := tx.Rollback(); rbErr.Error != nil {
-			common.Error("failed to rollback transaction", rbErr.Error)
-		}
-	}
-
-	result.DeletedDetails = append(result.DeletedDetails, "Start to delete owned tenant.")
-	// Delete owned tenant data
-	if ownedTenantID != "" {
-		// 1. Get knowledge base IDs
-		kbIDs, err := s.kbDAO.GetKBIDsByTenantIDSimple(ownedTenantID)
-		if err != nil {
-			common.Warn("failed to get knowledge base IDs", zap.Error(err))
-		}
-
-		if len(kbIDs) > 0 {
-			// 2. Get document IDs
-			docIDs, err := s.documentDAO.GetAllDocIDsByKBIDs(kbIDs)
-			if err != nil {
-				common.Warn("failed to get document IDs", zap.Error(err))
-			}
-
-			// 3. Delete tasks by document IDs
-			if len(docIDs) > 0 {
-				docIDList := make([]string, len(docIDs))
-				for i, d := range docIDs {
-					docIDList[i] = d["id"]
-				}
-				if delErr := tx.Unscoped().Where("doc_id IN ?", docIDList).Delete(&entity.Task{}); delErr.Error != nil {
-					common.Warn("failed to delete tasks", zap.Error(delErr.Error))
-				}
-			}
-
-			// 4. Delete documents
-			if delErr := tx.Unscoped().Where("kb_id IN ?", kbIDs).Delete(&entity.Document{}); delErr.Error != nil {
-				common.Warn("failed to delete documents", zap.Error(delErr.Error))
-			}
-
-			// 5. Delete knowledge bases
-			if delErr := tx.Unscoped().Where("id IN ?", kbIDs).Delete(&entity.Knowledgebase{}); delErr.Error != nil {
-				common.Warn("failed to delete knowledge bases", zap.Error(delErr.Error))
-			}
-		}
-
-		// 6. Delete files
-		if delErr := tx.Unscoped().Where("tenant_id = ?", ownedTenantID).Delete(&entity.File{}); delErr.Error != nil {
-			common.Warn("failed to delete files", zap.Error(delErr.Error))
-		}
-
-		// 7. Delete user canvas (agents)
-		if delErr := tx.Unscoped().Where("user_id = ?", ownedTenantID).Delete(&entity.UserCanvas{}); delErr.Error != nil {
-			common.Warn("failed to delete user canvas", zap.Error(delErr.Error))
-		}
-
-		// 8. Get dialog IDs
-		var dialogIDs []string
-		if pluckErr := tx.Model(&entity.Chat{}).Where("tenant_id = ?", ownedTenantID).Pluck("id", &dialogIDs); pluckErr.Error != nil {
-			common.Warn("failed to get dialog IDs", zap.Error(pluckErr.Error))
-		}
-
-		// 9. Delete chat sessions
-		if len(dialogIDs) > 0 {
-			if delErr := tx.Unscoped().Where("dialog_id IN ?", dialogIDs).Delete(&entity.ChatSession{}); delErr.Error != nil {
-				common.Warn("failed to delete chat sessions", zap.Error(delErr.Error))
-			}
-		}
-
-		// 10. Delete chats/dialogs
-		if delErr := tx.Unscoped().Where("tenant_id = ?", ownedTenantID).Delete(&entity.Chat{}); delErr.Error != nil {
-			common.Warn("failed to delete chats", zap.Error(delErr.Error))
-		}
-
-		// 11. Delete API tokens
-		if delErr := tx.Unscoped().Where("tenant_id = ?", ownedTenantID).Delete(&entity.APIToken{}); delErr.Error != nil {
-			common.Warn("failed to delete API tokens", zap.Error(delErr.Error))
-		}
-
-		// 12. Delete API4Conversations
-		if len(dialogIDs) > 0 {
-			if delErr := tx.Unscoped().Where("dialog_id IN ?", dialogIDs).Delete(&entity.API4Conversation{}); delErr.Error != nil {
-				common.Warn("failed to delete API4Conversations", zap.Error(delErr.Error))
-			}
-		}
-
-		var tenantLLMCount int64
-		tx.Model(&entity.TenantLLM{}).Where("tenant_id = ?", ownedTenantID).Count(&tenantLLMCount)
-		result.TenantLLMCount = int(tenantLLMCount)
-		result.DeletedDetails = append(result.DeletedDetails, fmt.Sprintf("- Deleted %d tenant-LLM records.", tenantLLMCount))
-
-		result.LangfuseCount = 0
-		result.DeletedDetails = append(result.DeletedDetails, fmt.Sprintf("- Deleted %d langfuse records.", result.LangfuseCount))
-
-		metadataTableName := fmt.Sprintf("ragflow_doc_meta_%s", ownedTenantID[:32])
-		result.MetadataTable = metadataTableName
-		result.DeletedDetails = append(result.DeletedDetails, fmt.Sprintf("- Deleted metadata table %s.", metadataTableName))
-
-		// 13. Delete tenant LLM configurations
-		if delErr := tx.Unscoped().Where("tenant_id = ?", ownedTenantID).Delete(&entity.TenantLLM{}); delErr.Error != nil {
-			common.Warn("failed to delete tenant LLM", zap.Error(delErr.Error))
-		}
-
-		var tenantCount int64
-		tx.Model(&entity.Tenant{}).Where("id = ?", ownedTenantID).Count(&tenantCount)
-		result.TenantCount = int(tenantCount)
-		// 14. Delete tenant
-		if delErr := tx.Unscoped().Where("id = ?", ownedTenantID).Delete(&entity.Tenant{}); delErr.Error != nil {
-			common.Warn("failed to delete tenant", zap.Error(delErr.Error))
-		}
-		result.DeletedDetails = append(result.DeletedDetails, fmt.Sprintf("- Deleted %d tenant.", result.TenantCount))
-	}
-
-	var userTenantCount int64
-	tx.Model(&entity.UserTenant{}).Where("user_id = ?", user.ID).Count(&userTenantCount)
-	result.UserTenantCount = int(userTenantCount)
-
-	// 15. Delete user-tenant relations
-	if delErr := tx.Unscoped().Where("user_id = ?", user.ID).Delete(&entity.UserTenant{}); delErr.Error != nil {
-		common.Warn("failed to delete user-tenant relations", zap.Error(delErr.Error))
-	}
-	result.DeletedDetails = append(result.DeletedDetails, fmt.Sprintf("- Deleted %d user-tenant records.", result.UserTenantCount))
-
-	result.UserCount = 1
-	// 16. Finally, hard delete user
-	if delErr := tx.Unscoped().Where("id = ?", user.ID).Delete(&entity.User{}); delErr.Error != nil {
-		rollbackTx()
-		return nil, fmt.Errorf("failed to delete user: %w", delErr.Error)
-	}
-	result.DeletedDetails = append(result.DeletedDetails, fmt.Sprintf("- Deleted %d user.", result.UserCount))
-
-	// Commit transaction
-	if commitErr := tx.Commit(); commitErr.Error != nil {
-		return nil, fmt.Errorf("failed to commit transaction: %w", commitErr.Error)
-	}
-
-	result.DeletedDetails = append(result.DeletedDetails, "Delete done!")
-
-	common.Info("Delete user success with all related data", zap.String("username", username))
-
-	return result, nil
+	return s.deleteUserData(ctx, user)
 }
 
 // ChangePassword change user password
@@ -758,14 +395,14 @@ func (s *Service) DeleteUser(username string) (*DeleteUserResult, error) {
 //
 // Returns:
 //   - error: error message
-func (s *Service) ChangePassword(username, newPassword string) error {
-	userList, err := s.userDAO.ListByEmail(username)
+func (s *Service) ChangePassword(ctx context.Context, username, newPassword string) error {
+	userList, err := s.userDAO.ListByEmail(ctx, dao.DB, username)
 	if err != nil || len(userList) == 0 {
-		return fmt.Errorf("User '%s' not found", username)
+		return fmt.Errorf("user '%s' not found", username)
 	}
 
 	if len(userList) > 1 {
-		return fmt.Errorf("Exist more than 1 user: %s!", username)
+		return fmt.Errorf("exist more than 1 user: %s", username)
 	}
 
 	user := userList[0]
@@ -786,7 +423,7 @@ func (s *Service) ChangePassword(username, newPassword string) error {
 
 	user.Password = &hashedPassword
 
-	if err := s.userDAO.Update(user); err != nil {
+	if err = s.userDAO.Update(ctx, dao.DB, user); err != nil {
 		return fmt.Errorf("failed to update user: %w", err)
 	}
 
@@ -800,14 +437,14 @@ func (s *Service) ChangePassword(username, newPassword string) error {
 //
 // Returns:
 //   - error: error message
-func (s *Service) UpdateUserActivateStatus(username string, isActive bool) error {
-	userList, err := s.userDAO.ListByEmail(username)
+func (s *Service) UpdateUserActivateStatus(ctx context.Context, username string, isActive bool) error {
+	userList, err := s.userDAO.ListByEmail(ctx, dao.DB, username)
 	if err != nil || len(userList) == 0 {
-		return fmt.Errorf("User '%s' not found", username)
+		return fmt.Errorf("user '%s' not found", username)
 	}
 
 	if len(userList) > 1 {
-		return fmt.Errorf("Exist more than 1 user: %s!", username)
+		return fmt.Errorf("exist more than 1 user: %s", username)
 	}
 
 	user := userList[0]
@@ -822,8 +459,12 @@ func (s *Service) UpdateUserActivateStatus(username string, isActive bool) error
 	}
 
 	user.IsActive = targetStatus
+	if !isActive {
+		invalidToken := "INVALID_" + common.GenerateToken()
+		user.AccessToken = &invalidToken
+	}
 
-	if err := s.userDAO.Update(user); err != nil {
+	if err = s.userDAO.Update(ctx, dao.DB, user); err != nil {
 		return fmt.Errorf("failed to update user: %w", err)
 	}
 
@@ -836,14 +477,14 @@ func (s *Service) UpdateUserActivateStatus(username string, isActive bool) error
 //
 // Returns:
 //   - error: error message
-func (s *Service) GrantAdmin(username string) error {
-	userList, err := s.userDAO.ListByEmail(username)
+func (s *Service) GrantAdmin(ctx context.Context, username string) error {
+	userList, err := s.userDAO.ListByEmail(ctx, dao.DB, username)
 	if err != nil || len(userList) == 0 {
-		return fmt.Errorf("User '%s' not found", username)
+		return fmt.Errorf("user '%s' not found", username)
 	}
 
 	if len(userList) > 1 {
-		return fmt.Errorf("Exist more than 1 user: %s!", username)
+		return fmt.Errorf("exist more than 1 user: %s", username)
 	}
 
 	user := userList[0]
@@ -855,7 +496,7 @@ func (s *Service) GrantAdmin(username string) error {
 	isSuperuser := true
 	user.IsSuperuser = &isSuperuser
 
-	if err := s.userDAO.Update(user); err != nil {
+	if err = s.userDAO.Update(ctx, dao.DB, user); err != nil {
 		return fmt.Errorf("failed to update user: %w", err)
 	}
 
@@ -868,14 +509,14 @@ func (s *Service) GrantAdmin(username string) error {
 //
 // Returns:
 //   - error: error message
-func (s *Service) RevokeAdmin(username string) error {
-	userList, err := s.userDAO.ListByEmail(username)
+func (s *Service) RevokeAdmin(ctx context.Context, username string) error {
+	userList, err := s.userDAO.ListByEmail(ctx, dao.DB, username)
 	if err != nil || len(userList) == 0 {
-		return fmt.Errorf("User '%s' not found", username)
+		return fmt.Errorf("user '%s' not found", username)
 	}
 
 	if len(userList) > 1 {
-		return fmt.Errorf("Exist more than 1 user: %s!", username)
+		return fmt.Errorf("exist more than 1 user: %s", username)
 	}
 
 	user := userList[0]
@@ -887,37 +528,25 @@ func (s *Service) RevokeAdmin(username string) error {
 	isSuperuser := false
 	user.IsSuperuser = &isSuperuser
 
-	if err := s.userDAO.Update(user); err != nil {
+	if err = s.userDAO.Update(ctx, dao.DB, user); err != nil {
 		return fmt.Errorf("failed to update user: %w", err)
 	}
 
 	return nil
 }
 
-// GetUserDatasets get user datasets
-func (s *Service) GetUserDatasets(username string) ([]map[string]interface{}, error) {
-	// TODO: Implement get user datasets
-	return []map[string]interface{}{}, nil
-}
-
-// GetUserAgents get user agents
-func (s *Service) GetUserAgents(username string) ([]map[string]interface{}, error) {
-	// TODO: Implement get user agents
-	return []map[string]interface{}{}, nil
-}
-
 // API Key methods
 
 // ListUserAPITokens get user API keys
-func (s *Service) ListUserAPITokens(username string) ([]map[string]interface{}, error) {
+func (s *Service) ListUserAPITokens(ctx context.Context, username string) ([]map[string]interface{}, error) {
 	// 1. Get user details
-	user, err := s.userDAO.GetByEmail(username)
+	user, err := s.userDAO.GetByEmail(ctx, dao.DB, username)
 	if err != nil {
 		return nil, fmt.Errorf("user not found: %w", err)
 	}
 
 	// 2. Get user's tenants
-	userTenants, err := s.userTenantDAO.GetByUserID(user.ID)
+	userTenants, err := s.userTenantDAO.GetByUserIDAndRole(ctx, dao.DB, user.ID, "owner")
 	if err != nil || len(userTenants) == 0 {
 		return nil, fmt.Errorf("tenant not found")
 	}
@@ -925,7 +554,7 @@ func (s *Service) ListUserAPITokens(username string) ([]map[string]interface{}, 
 	tenantID := userTenants[0].TenantID
 
 	// 3. Get API tokens by tenant ID
-	tokens, err := s.apiTokenDAO.GetByTenantID(tenantID)
+	tokens, err := s.apiTokenDAO.GetByTenantID(ctx, dao.DB, tenantID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get API tokens: %w", err)
 	}
@@ -934,6 +563,7 @@ func (s *Service) ListUserAPITokens(username string) ([]map[string]interface{}, 
 	result := make([]map[string]interface{}, 0, len(tokens))
 	for _, token := range tokens {
 		result = append(result, map[string]interface{}{
+			"user_id":     token.UserID,
 			"tenant_id":   token.TenantID,
 			"token":       token.Token,
 			"beta":        token.Beta,
@@ -950,15 +580,15 @@ func (s *Service) ListUserAPITokens(username string) ([]map[string]interface{}, 
 }
 
 // GenerateUserAPIToken generate API key for user
-func (s *Service) GenerateUserAPIToken(username string) (map[string]interface{}, error) {
+func (s *Service) GenerateUserAPIToken(ctx context.Context, username string) (map[string]interface{}, error) {
 	// 1. Get user details
-	user, err := s.userDAO.GetByEmail(username)
+	user, err := s.userDAO.GetByEmail(ctx, dao.DB, username)
 	if err != nil {
 		return nil, fmt.Errorf("user not found: %w", err)
 	}
 
 	// 2. Get user's tenants
-	userTenants, err := s.userTenantDAO.GetByUserID(user.ID)
+	userTenants, err := s.userTenantDAO.GetByUserIDAndRole(ctx, dao.DB, user.ID, "owner")
 	if err != nil || len(userTenants) == 0 {
 		return nil, fmt.Errorf("tenant not found")
 	}
@@ -966,21 +596,23 @@ func (s *Service) GenerateUserAPIToken(username string) (map[string]interface{},
 	tenantID := userTenants[0].TenantID
 
 	// 3. Generate API token
-	key := utility.GenerateAPIToken()
-	beta := utility.GenerateBetaAPIToken(key)
+	key := common.GenerateAPIToken()
+	beta := common.GenerateBetaAPIToken()
 
 	apiToken := &entity.APIToken{
 		TenantID: tenantID,
+		UserID:   &user.ID,
 		Token:    key,
 		Beta:     &beta,
 	}
 
 	// 4. Save API token
-	if err = s.apiTokenDAO.Create(apiToken); err != nil {
+	if err = s.apiTokenDAO.Create(ctx, dao.DB, apiToken); err != nil {
 		return nil, fmt.Errorf("failed to generate API key: %w", err)
 	}
 
 	return map[string]interface{}{
+		"user_id":     user.ID,
 		"tenant_id":   tenantID,
 		"token":       key,
 		"beta":        beta,
@@ -992,15 +624,15 @@ func (s *Service) GenerateUserAPIToken(username string) (map[string]interface{},
 }
 
 // DeleteUserAPIToken delete user API key
-func (s *Service) DeleteUserAPIToken(username, key string) error {
+func (s *Service) DeleteUserAPIToken(ctx context.Context, username, key string) error {
 	// 1. Get user details
-	user, err := s.userDAO.GetByEmail(username)
+	user, err := s.userDAO.GetByEmail(ctx, dao.DB, username)
 	if err != nil {
 		return fmt.Errorf("user not found: %w", err)
 	}
 
 	// 2. Get user's tenants
-	userTenants, err := s.userTenantDAO.GetByUserID(user.ID)
+	userTenants, err := s.userTenantDAO.GetByUserIDAndRole(ctx, dao.DB, user.ID, "owner")
 	if err != nil || len(userTenants) == 0 {
 		return fmt.Errorf("tenant not found")
 	}
@@ -1008,7 +640,7 @@ func (s *Service) DeleteUserAPIToken(username, key string) error {
 	tenantID := userTenants[0].TenantID
 
 	// 3. Delete API token
-	rowsAffected, err := s.apiTokenDAO.DeleteByTenantIDAndToken(tenantID, key)
+	rowsAffected, err := s.apiTokenDAO.DeleteByTenantIDAndToken(ctx, dao.DB, tenantID, key)
 	if err != nil {
 		return fmt.Errorf("failed to delete API key: %w", err)
 	}
@@ -1020,50 +652,126 @@ func (s *Service) DeleteUserAPIToken(username, key string) error {
 	return nil
 }
 
-// ListServices get all services
-func (s *Service) ListServices() ([]map[string]interface{}, error) {
-	allConfigs := server.GetAllConfigs()
+type ServiceStatus struct {
+	Type    string `json:"type"`
+	Name    string `json:"name"`
+	Host    string `json:"host"`
+	Port    int    `json:"port"`
+	Status  string `json:"status"`
+	Elapsed string `json:"elapsed"`
+	Message string `json:"message"`
+}
 
-	var results []map[string]interface{}
-	for _, configDict := range allConfigs {
-		serviceType := configDict["service_type"]
-		if serviceType != "ragflow_server" {
-			// Get service details to check status
-			serviceDetail, err := s.GetServiceDetails(configDict)
-			if err == nil {
-				if status, ok := serviceDetail["status"]; ok {
-					configDict["status"] = status
-				} else {
-					configDict["status"] = "timeout"
-				}
-			} else {
-				configDict["status"] = "timeout"
-			}
-			if serviceDetail != nil {
-				results = append(results, configDict)
-			}
-		}
+func newServiceStatus(typeStr, nameStr, host string, port int, statusStr string, startTime time.Time, messageStr string) ServiceStatus {
+	return ServiceStatus{
+		Type:    typeStr,
+		Name:    nameStr,
+		Host:    host,
+		Port:    port,
+		Status:  statusStr,
+		Elapsed: fmt.Sprintf("%.1d", time.Since(startTime).Milliseconds()),
+		Message: messageStr,
 	}
+}
+
+func serviceEndpoint(raw string, defaultPort int) (string, int) {
+	if parsed, err := url.Parse(raw); err == nil && parsed.Hostname() != "" {
+		raw = parsed.Host
+	}
+	host, port, err := net.SplitHostPort(raw)
+	if err == nil {
+		var portNumber int
+		fmt.Sscanf(port, "%d", &portNumber)
+		return host, portNumber
+	}
+	return raw, defaultPort
+}
+
+// ListServices get all services
+func (s *Service) ListServices(ctx context.Context) ([]ServiceStatus, error) {
+
+	var results []ServiceStatus
+
+	globalConfig := server.GetConfig()
+	// Database
+	databaseType := globalConfig.DatabaseType()
+	switch databaseType {
+	case "mysql":
+		mysqlStatus := s.getMySQLStatus(ctx)
+		results = append(results, mysqlStatus)
+	case "vastbase":
+		vastbaseConfig := globalConfig.GetVastbaseMetaConfig()
+		results = append(results, s.pingDatabaseStatus(ctx, "vastbase", vastbaseConfig.Host, vastbaseConfig.Port))
+	default:
+		mysqlConfig := globalConfig.GetMySQLConfig()
+		results = append(results, newServiceStatus("database", databaseType, mysqlConfig.Host, mysqlConfig.Port, "not available", time.Now(), "not supported database type"))
+	}
+
+	// Doc engine
+	docEngineImpl := engine.Get()
+	docHost, docPort := "-", 0
+	if docEngineImpl.GetType() == "infinity" {
+		docHost, docPort = serviceEndpoint(globalConfig.GetInfinityConfig().URI, 0)
+	} else if docEngineImpl.GetType() == "elasticsearch" {
+		docHost, docPort = serviceEndpoint(globalConfig.GetElasticsearchConfig().Hosts, 0)
+	}
+	err := docEngineImpl.Ping(ctx)
+	if err == nil {
+		results = append(results, newServiceStatus("doc_engine", docEngineImpl.GetType(), docHost, docPort, "alive", time.Now(), ""))
+	} else {
+		results = append(results, newServiceStatus("doc_engine", docEngineImpl.GetType(), docHost, docPort, "timeout", time.Now(), err.Error()))
+	}
+
+	// storage engine
+	storageImpl := storage.GetStorageFactory().GetStorage()
+	storageHost, storagePort := "-", 0
+	if storageImpl.Type() == "minio" {
+		storageHost, storagePort = serviceEndpoint(globalConfig.GetMinioConfig().Host, 0)
+	}
+	storageHealth := storageImpl.Health(ctx)
+	if storageHealth {
+		results = append(results, newServiceStatus("storage_engine", storageImpl.Type(), storageHost, storagePort, "alive", time.Now(), ""))
+	} else {
+		results = append(results, newServiceStatus("storage_engine", storageImpl.Type(), storageHost, storagePort, "timeout", time.Now(), ""))
+	}
+
+	// cache engine
+	cacheType := globalConfig.CacheEngineType()
+	switch cacheType {
+	// The Go stack talks to Kvrocks. "redis" is accepted for backwards
+	// compatibility with the shared service_conf.yaml.template; both map to
+	// the same Kvrocks backend, so probe the same connection.
+	case "redis", "kvrocks":
+		kvrocksStatus := s.getKvrocksStatus(ctx)
+		results = append(results, kvrocksStatus)
+	default:
+		redisConfig := globalConfig.GetKvrocksConfig()
+		results = append(results, newServiceStatus("cache", cacheType, redisConfig.Host, redisConfig.Port, "not available", time.Now(), "not supported cache type"))
+	}
+
+	// message queue
+	messageQueueImpl := engine.GetMessageQueueEngine()
+	messageQueueStatus := messageQueueImpl.CheckStatus()
+	if messageQueueStatus == "CONNECTED" {
+		messageQueueStatus = "alive"
+	}
+	natsConfig := globalConfig.GetNATSConfig()
+	results = append(results, newServiceStatus("message_queue", messageQueueImpl.Type(), natsConfig.Host, natsConfig.Port, messageQueueStatus, time.Now(), ""))
+
+	results = append(results, s.GetEEServicesStatus(ctx)...)
 
 	serverList := GlobalServerStore.ListInfos()
-	now := time.Now()
+	serverList = AppendServiceList(serverList)
 	for _, serverStatus := range serverList {
-		serverItem := make(map[string]interface{})
-		serverItem["name"] = serverStatus.ServerName
-		serverItem["service_type"] = serverStatus.ServerType
-		serverItem["host"] = serverStatus.Host
-		serverItem["port"] = serverStatus.Port
+		now := time.Now()
+		serverItem := newServiceStatus(string(serverStatus.ServerType), serverStatus.ServerName, serverStatus.Host, serverStatus.Port, "", serverStatus.Timestamp, "")
 		// the difference between now and serverStatus.Timestamp is less than 5 seconds, then the server is alive
-		if now.Sub(serverStatus.Timestamp) < 30*time.Second {
-			serverItem["status"] = "alive"
+		if now.Sub(serverStatus.Timestamp) < 5*globalConfig.GetHeartbeatInterval() {
+			serverItem.Status = "alive"
 		} else {
-			serverItem["status"] = "timeout"
+			serverItem.Status = "timeout"
 		}
 		results = append(results, serverItem)
-	}
-
-	for id, result := range results {
-		result["id"] = id
 	}
 
 	return results, nil
@@ -1075,338 +783,170 @@ func (s *Service) GetServicesByType(serviceType string) ([]map[string]interface{
 }
 
 // GetServiceDetails get service details
-func (s *Service) GetServiceDetails(configDict map[string]interface{}) (map[string]interface{}, error) {
-	serviceType, _ := configDict["service_type"].(string)
-	name, _ := configDict["name"].(string)
-
-	// Call detail function based on service type
-	switch serviceType {
-	case "meta_data":
-		return s.getMySQLStatus(name)
-	case "message_queue":
-		switch name {
-		case "redis":
-			return s.getRedisInfo(name)
-		case "nats":
-			host := configDict["host"].(string)
-			port := configDict["port"].(int)
-			return s.checkNatsAlive(name, host, port)
-		default:
-			return map[string]interface{}{
-				"service_name": name,
-				"status":       "unknown",
-				"message":      "Service type not supported",
-			}, nil
-		}
-	case "retrieval":
-		// Check the extra.retrieval_type to determine which retrieval service
-		if extra, ok := configDict["extra"].(map[string]interface{}); ok {
-			if retrievalType, ok := extra["retrieval_type"].(string); ok {
-				if retrievalType == "infinity" {
-					return s.getInfinityStatus(name)
-				}
-			}
-		}
-		return s.getESClusterStats(name)
-	case "ragflow_server":
-		return s.checkRAGFlowServerAlive(name)
-	case "file_store":
-		return s.checkMinioAlive(name)
-	default:
-		return nil, nil
-	}
+func (s *Service) GetServiceDetails(configDict map[string]interface{}) ([]ServiceStatus, error) {
+	//serviceType, _ := configDict["service_type"].(string)
+	//name, _ := configDict["name"].(string)
+	//ctx := context.Background()
+	//
+	//// Call detail function based on service type
+	//switch serviceType {
+	//case "meta_data":
+	//	return s.getMySQLStatus(ctx), nil
+	//case "cache":
+	//	return s.getKvrocksStatus(ctx), nil
+	//case "message_queue":
+	//	host := configDict["host"].(string)
+	//	port := configDict["port"].(int)
+	//	return s.checkNatsAlive(name, host, port)
+	//case "retrieval":
+	//	// Check the extra.retrieval_type to determine which retrieval service
+	//	if extra, ok := configDict["extra"].(map[string]interface{}); ok {
+	//		if retrievalType, ok := extra["retrieval_type"].(string); ok {
+	//			if retrievalType == "infinity" {
+	//				return s.getInfinityStatus(name)
+	//			}
+	//		}
+	//	}
+	//	return s.getESClusterStats(name)
+	//case "ragflow_server":
+	//	return s.checkRAGFlowServerAlive(name)
+	//case "file_store":
+	//	return s.checkMinioAlive(name)
+	//case "olap":
+	//	return s.checkOlapAlive(name)
+	//case "tracing":
+	//	return s.checkTracingAlive(name)
+	//default:
+	//	return nil, nil
+	//}
+	return nil, nil
 }
 
 // getMySQLStatus gets MySQL service status
-func (s *Service) getMySQLStatus(name string) (map[string]interface{}, error) {
+func (s *Service) getMySQLStatus(ctx context.Context) ServiceStatus {
+
+	serviceType := "database"
+	name := "mysql"
 	startTime := time.Now()
 
-	// Check basic connectivity with SELECT 1
 	sqlDB, err := dao.DB.DB()
 	if err != nil {
-		return map[string]interface{}{
-			"service_name": name,
-			"status":       "timeout",
-			"elapsed":      fmt.Sprintf("%.1d", time.Since(startTime).Milliseconds()),
-			"message":      err.Error(),
-		}, nil
+		mysqlConfig := server.GetConfig().GetMySQLConfig()
+		return newServiceStatus(serviceType, name, mysqlConfig.Host, mysqlConfig.Port, "not connected", startTime, err.Error())
 	}
 
 	// Execute SELECT 1 to check connectivity
-	_, err = sqlDB.Exec("SELECT 1")
+	err = sqlDB.PingContext(ctx)
 	if err != nil {
-		return map[string]interface{}{
-			"service_name": name,
-			"status":       "timeout",
-			"elapsed":      fmt.Sprintf("%.1d", time.Since(startTime).Milliseconds()),
-			"message":      err.Error(),
-		}, nil
+		mysqlConfig := server.GetConfig().GetMySQLConfig()
+		return newServiceStatus(serviceType, name, mysqlConfig.Host, mysqlConfig.Port, "timeout", startTime, err.Error())
 	}
 
-	return map[string]interface{}{
-		"service_name": name,
-		"status":       "alive",
-		"elapsed":      fmt.Sprintf("%.1d", time.Since(startTime).Milliseconds()),
-		"message":      "MySQL connection successful",
-	}, nil
+	mysqlConfig := server.GetConfig().GetMySQLConfig()
+	return newServiceStatus(serviceType, name, mysqlConfig.Host, mysqlConfig.Port, "alive", startTime, "")
 }
 
-// getRedisInfo gets Redis service info
-func (s *Service) getRedisInfo(name string) (map[string]interface{}, error) {
+// pingDatabaseStatus reports the SQL metadata database status for the
+// non-MySQL backends. The connectivity probe is the same SELECT 1 ping the
+// MySQL path uses; only the reported endpoint differs.
+func (s *Service) pingDatabaseStatus(ctx context.Context, name, host string, port int) ServiceStatus {
+	serviceType := "database"
 	startTime := time.Now()
 
-	redisClient := redis.Get()
-	if redisClient == nil {
-		return map[string]interface{}{
-			"service_name": name,
-			"status":       "timeout",
-			"elapsed":      fmt.Sprintf("%.1d", time.Since(startTime).Milliseconds()),
-			"error":        "Redis client not initialized",
-		}, nil
+	sqlDB, err := dao.DB.DB()
+	if err != nil {
+		return newServiceStatus(serviceType, name, host, port, "not connected", startTime, err.Error())
 	}
 
-	// Check health
-	if !redisClient.Health() {
-		return map[string]interface{}{
-			"service_name": name,
-			"status":       "timeout",
-			"elapsed":      fmt.Sprintf("%.1d", time.Since(startTime).Milliseconds()),
-			"error":        "Redis health check failed",
-		}, nil
+	// The DSN allows a 30s connect_timeout, so an unreachable host would
+	// otherwise hold ListServices for the full dial timeout.
+	pingCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if err = sqlDB.PingContext(pingCtx); err != nil {
+		return newServiceStatus(serviceType, name, host, port, "timeout", startTime, err.Error())
 	}
 
-	return map[string]interface{}{
-		"service_name": name,
-		"status":       "alive",
-		"elapsed":      fmt.Sprintf("%.1d", time.Since(startTime).Milliseconds()),
-		"message":      "Redis connection successful",
-	}, nil
+	return newServiceStatus(serviceType, name, host, port, "alive", startTime, "")
+}
+
+// getKvrocksStatus gets the Kvrocks service status.
+func (s *Service) getKvrocksStatus(ctx context.Context) ServiceStatus {
+
+	serviceType := "cache"
+	name := "kvrocks"
+
+	startTime := time.Now()
+	kvrocksConfig := server.GetConfig().GetKvrocksConfig()
+
+	kvrocksClient := kvrocks.Get()
+	if kvrocksClient.Health(ctx) {
+		return newServiceStatus(serviceType, name, kvrocksConfig.Host, kvrocksConfig.Port, "alive", startTime, "")
+	}
+
+	return newServiceStatus(serviceType, name, kvrocksConfig.Host, kvrocksConfig.Port, "timeout", startTime, "Kvrocks health check failed")
 }
 
 // getESClusterStats gets Elasticsearch cluster stats
-func (s *Service) getESClusterStats(name string) (map[string]interface{}, error) {
-	// Check if Elasticsearch is the doc engine
-	docEngine := os.Getenv("DOC_ENGINE")
-	if docEngine == "" {
-		docEngine = "elasticsearch"
-	}
-	if docEngine != "elasticsearch" {
-		return map[string]interface{}{
-			"service_name": name,
-			"status":       "timeout",
-			"message":      "error: Elasticsearch is not in use.",
-		}, nil
-	}
+func (s *Service) getESClusterStats(ctx context.Context, serviceType string) map[string]interface{} {
+	name := "elasticsearch"
+	startTime := time.Now()
 
-	// Get ES config from server config
 	cfg := server.GetConfig()
-	if cfg == nil || cfg.DocEngine.ES == nil {
+	if cfg == nil || !cfg.IsElasticConfigured() {
 		return map[string]interface{}{
-			"service_name": name,
-			"status":       "timeout",
-			"message":      "error: Elasticsearch configuration not found",
-		}, nil
+			"type":    serviceType,
+			"name":    name,
+			"status":  "timeout",
+			"elapsed": fmt.Sprintf("%.1d", time.Since(startTime).Milliseconds()),
+			"message": "error: Elasticsearch configuration not found",
+		}
 	}
 
 	// Create ES engine and get cluster stats
-	esEngine, err := elasticsearch.NewEngine(cfg.DocEngine.ES)
+	esEngine, err := elasticsearch.NewEngine(ctx, cfg.GetElasticsearchConfig())
 	if err != nil {
 		return map[string]interface{}{
-			"service_name": name,
-			"status":       "timeout",
-			"message":      fmt.Sprintf("error: %s", err.Error()),
-		}, nil
+			"type":    serviceType,
+			"name":    name,
+			"status":  "timeout",
+			"elapsed": fmt.Sprintf("%.1d", time.Since(startTime).Milliseconds()),
+			"message": fmt.Sprintf("error: %s", err.Error()),
+		}
 	}
 	defer esEngine.Close()
 
-	clusterStats, err := esEngine.GetClusterStats()
+	clusterStats, err := esEngine.GetClusterStats(ctx)
 	if err != nil {
 		return map[string]interface{}{
-			"service_name": name,
-			"status":       "timeout",
-			"message":      fmt.Sprintf("error: %s", err.Error()),
-		}, nil
+			"type":    serviceType,
+			"name":    name,
+			"status":  "timeout",
+			"elapsed": fmt.Sprintf("%.1d", time.Since(startTime).Milliseconds()),
+			"message": fmt.Sprintf("error: %s", err.Error()),
+		}
 	}
 
 	return map[string]interface{}{
-		"service_name": name,
-		"status":       "alive",
-		"message":      clusterStats,
-	}, nil
+		"type":    serviceType,
+		"name":    name,
+		"status":  "alive",
+		"elapsed": fmt.Sprintf("%.1d", time.Since(startTime).Milliseconds()),
+		"message": clusterStats,
+	}
 }
 
 // getInfinityStatus gets Infinity service status
-func (s *Service) getInfinityStatus(name string) (map[string]interface{}, error) {
+func (s *Service) getInfinityStatus(serviceType string) map[string]interface{} {
+	name := "infinity"
+	startTime := time.Now()
 	// TODO: Implement actual Infinity health check
 	return map[string]interface{}{
-		"service_name": name,
-		"status":       "unknown",
-		"message":      "Infinity health check not implemented",
-	}, nil
-}
-
-// checkRAGFlowServerAlive checks if RAGFlow server is alive
-func (s *Service) checkRAGFlowServerAlive(name string) (map[string]interface{}, error) {
-	startTime := time.Now()
-
-	// Get ragflow config from allConfigs
-	var host string
-	var port int
-	allConfigs := server.GetAllConfigs()
-	for _, config := range allConfigs {
-		if serviceType, ok := config["service_type"].(string); ok && serviceType == "ragflow_server" {
-			if h, ok := config["host"].(string); ok {
-				host = h
-			}
-			if p, ok := config["port"].(int); ok {
-				port = p
-			}
-			break
-		}
+		"type":    serviceType,
+		"name":    name,
+		"status":  "unknown",
+		"elapsed": fmt.Sprintf("%.1d", time.Since(startTime).Milliseconds()),
+		"message": "Infinity health check not implemented",
 	}
-
-	// Default values
-	if host == "" {
-		host = "127.0.0.1"
-	}
-	if port == 0 {
-		port = 9380
-	}
-
-	// Replace 0.0.0.0 with 127.0.0.1 for local check
-	if host == "0.0.0.0" {
-		host = "127.0.0.1"
-	}
-
-	url := fmt.Sprintf("http://%s:%d/v1/system/ping", host, port)
-
-	// Create HTTP client with timeout
-	client := &http.Client{
-		Timeout: 10 * time.Second,
-	}
-
-	resp, err := client.Get(url)
-	if err != nil {
-		return map[string]interface{}{
-			"service_name": name,
-			"status":       "timeout",
-			"message":      fmt.Sprintf("error: %s", err.Error()),
-		}, nil
-	}
-	defer resp.Body.Close()
-
-	elapsed := time.Since(startTime).Milliseconds()
-	if resp.StatusCode == 200 {
-		return map[string]interface{}{
-			"service_name": name,
-			"status":       "alive",
-			"message":      fmt.Sprintf("Confirm elapsed: %.1f ms.", float64(elapsed)),
-		}, nil
-	}
-
-	return map[string]interface{}{
-		"service_name": name,
-		"status":       "timeout",
-		"message":      fmt.Sprintf("Confirm elapsed: %.1f ms.", float64(elapsed)),
-	}, nil
-}
-
-// checkMinioAlive checks if MinIO is alive
-func (s *Service) checkMinioAlive(name string) (map[string]interface{}, error) {
-	startTime := time.Now()
-
-	// Get minio config from allConfigs
-	var host string
-	var port int
-	var secure bool
-	var verify bool = true
-
-	allConfigs := server.GetAllConfigs()
-	for _, config := range allConfigs {
-		if serviceType, ok := config["service_type"].(string); ok && serviceType == "file_store" {
-			// Get host from config
-			if h, ok := config["host"].(string); ok {
-				host = h
-			}
-
-			if p, ok := config["port"].(int); ok {
-				port = p
-			} else if p, ok := config["port"].(float64); ok {
-				port = int(p)
-			} else if p, ok := config["port"].(string); ok {
-				if parsedPort, err := strconv.Atoi(p); err == nil {
-					port = parsedPort
-				}
-			}
-			// Get secure from extra config
-			if extra, ok := config["extra"].(map[string]interface{}); ok {
-				if s, ok := extra["secure"].(bool); ok {
-					secure = s
-				} else if s, ok := extra["secure"].(string); ok {
-					secure = s == "true" || s == "1" || s == "yes"
-				}
-				if v, ok := extra["verify"].(bool); ok {
-					verify = v
-				} else if v, ok := extra["verify"].(string); ok {
-					verify = !(v == "false" || v == "0" || v == "no")
-				}
-			}
-			break
-		}
-	}
-
-	// Default host
-	if host == "" {
-		host = "localhost"
-	}
-	if port == 0 {
-		port = 9000
-	}
-
-	// Determine scheme
-	scheme := "http"
-	if secure {
-		scheme = "https"
-	}
-
-	url := fmt.Sprintf("%s://%s:%d/minio/health/live", scheme, host, port)
-
-	// Create HTTP client with timeout
-	client := &http.Client{
-		Timeout: 10 * time.Second,
-	}
-
-	// If verify is false, we need to skip SSL verification
-	if !verify && scheme == "https" {
-		client.Transport = &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-		}
-	}
-
-	resp, err := client.Get(url)
-	if err != nil {
-		return map[string]interface{}{
-			"service_name": name,
-			"status":       "timeout",
-			"message":      fmt.Sprintf("error: %s", err.Error()),
-		}, nil
-	}
-	defer resp.Body.Close()
-
-	elapsed := time.Since(startTime).Milliseconds()
-	if resp.StatusCode == 200 {
-		return map[string]interface{}{
-			"service_name": name,
-			"status":       "alive",
-			"message":      fmt.Sprintf("Confirm elapsed: %.1f ms.", float64(elapsed)),
-		}, nil
-	}
-
-	return map[string]interface{}{
-		"service_name": name,
-		"status":       "timeout",
-		"message":      fmt.Sprintf("Confirm elapsed: %.1f ms.", float64(elapsed)),
-	}, nil
 }
 
 // checkTaskExecutorAlive checks if task executor is alive
@@ -1423,6 +963,13 @@ func (s *Service) checkTaskExecutorAlive(name string) (map[string]interface{}, e
 func (s *Service) checkNatsAlive(name string, ip string, port int) (map[string]interface{}, error) {
 
 	msgQueueEngine := engine.GetMessageQueueEngine()
+	if msgQueueEngine == nil {
+		return map[string]interface{}{
+			"service_name": name,
+			"status":       "Message queue engine not initialized",
+		}, nil
+	}
+
 	status := msgQueueEngine.CheckStatus()
 
 	return map[string]interface{}{
@@ -1431,31 +978,66 @@ func (s *Service) checkNatsAlive(name string, ip string, port int) (map[string]i
 	}, nil
 }
 
+// checkTracingAlive checks if tracing is alive
+func (s *Service) checkTracingAlive(name string) (map[string]interface{}, error) {
+	return map[string]interface{}{
+		"service_name": name,
+		"status":       "unknown",
+		"message":      "Tracing health check not implemented",
+	}, nil
+}
+
+// checkOlapAlive checks if ClickHouse is alive
+func (s *Service) checkOlapAlive(name string) (map[string]interface{}, error) {
+	clickhouseDriver := clickhouse.GetDriver()
+	if clickhouseDriver == nil {
+		return map[string]interface{}{
+			"service_name": name,
+			"status":       "unknown",
+		}, nil
+	}
+
+	status, err := clickhouseDriver.Status()
+	if err != nil {
+		return map[string]interface{}{
+			"service_name": name,
+			"status":       "timeout",
+			"message":      fmt.Sprintf("error: %s", err.Error()),
+		}, nil
+	}
+
+	return map[string]interface{}{
+		"service_name": name,
+		"status":       "alive",
+		"message":      status,
+	}, nil
+}
+
 // ShutdownService shutdown service
-func (s *Service) ShutdownService(serviceID string) (map[string]interface{}, error) {
+func (s *Service) ShutdownService(serviceName string) (map[string]interface{}, error) {
 	// TODO: Implement with proper service manager
 	return map[string]interface{}{
-		"command":    "shutdown service",
-		"service_id": serviceID,
-		"error":      "shutdown service not implemented",
+		"command":      "shutdown service",
+		"service_name": serviceName,
+		"error":        "shutdown service not implemented",
 	}, nil
 }
 
 // StartService start service
-func (s *Service) StartService(serviceID string) (map[string]interface{}, error) {
+func (s *Service) StartService(serviceName string) (map[string]interface{}, error) {
 	return map[string]interface{}{
-		"command":    "start service",
-		"service_id": serviceID,
-		"error":      "command 'start service' isn't implemented",
+		"command":      "start service",
+		"service_name": serviceName,
+		"error":        "command 'start service' isn't implemented",
 	}, nil
 }
 
 // RestartService restart service
-func (s *Service) RestartService(serviceID string) (map[string]interface{}, error) {
+func (s *Service) RestartService(serviceName string) (map[string]interface{}, error) {
 	return map[string]interface{}{
-		"command":    "restart service",
-		"service_id": serviceID,
-		"error":      "command 'restart service' isn't implemented",
+		"command":      "restart service",
+		"service_name": serviceName,
+		"error":        "command 'restart service' isn't implemented",
 	}, nil
 }
 
@@ -1481,14 +1063,14 @@ func NewAdminException(message string) *AdminException {
 // GetVariable get variable by name
 // Returns the exact system setting with the given name, or settings matching the
 // given name prefix when an exact setting does not exist.
-func (s *Service) GetVariable(varName string) ([]map[string]interface{}, error) {
-	settings, err := s.systemSettingsDAO.GetByName(varName)
+func (s *Service) GetVariable(ctx context.Context, varName string) ([]map[string]interface{}, error) {
+	settings, err := s.systemSettingsDAO.GetByName(ctx, dao.DB, varName)
 	if err != nil {
 		return nil, err
 	}
 
 	if len(settings) == 0 {
-		settings, err = s.systemSettingsDAO.GetByNamePrefix(varName)
+		settings, err = s.systemSettingsDAO.GetByNamePrefix(ctx, dao.DB, varName)
 		if err != nil {
 			return nil, err
 		}
@@ -1496,51 +1078,55 @@ func (s *Service) GetVariable(varName string) ([]map[string]interface{}, error) 
 			return nil, NewAdminException("Can't get setting: " + varName)
 		}
 	}
-	return common.FormatSystemSettings(settings), nil
+	return entity.FormatSystemSettings(settings), nil
 }
 
 // ListAllVariables list all variables
 // Returns all system settings from database
-func (s *Service) ListAllVariables() ([]map[string]interface{}, error) {
-	settings, err := s.systemSettingsDAO.GetAll()
+func (s *Service) ListAllVariables(ctx context.Context) ([]map[string]interface{}, error) {
+	settings, err := s.systemSettingsDAO.GetAll(ctx, dao.DB)
 	if err != nil {
 		return nil, err
 	}
 
-	return common.FormatSystemSettings(settings), nil
+	return entity.FormatSystemSettings(settings), nil
 }
 
 // SetVariable set variable
 // Creates or updates a system setting
 // If the setting exists, updates it; otherwise creates a new one
-func (s *Service) SetVariable(varName, varValue string) error {
-	settings, err := s.systemSettingsDAO.GetByName(varName)
+func (s *Service) SetVariable(ctx context.Context, varName, varValue string) error {
+	return s.setVariable(ctx, dao.DB, varName, varValue)
+}
+
+func (s *Service) setVariable(ctx context.Context, db *gorm.DB, varName, varValue string) error {
+	settings, err := s.systemSettingsDAO.GetByName(ctx, db, varName)
 	if err != nil {
 		return err
 	}
 
 	if len(settings) == 1 {
 		setting := &settings[0]
-		if err = common.ValidateSystemSettingValue(*setting, varValue); err != nil {
+		if err = entity.ValidateSystemSettingValue(*setting, varValue); err != nil {
 			return err
 		}
 		setting.Value = varValue
-		return s.systemSettingsDAO.UpdateByName(varName, setting)
+		return s.systemSettingsDAO.UpdateByName(ctx, db, varName, setting)
 	} else if len(settings) > 1 {
 		return NewAdminException("Can't update more than 1 setting: " + varName)
 	}
 
-	dataType := common.InferSystemSettingDataType(varName)
+	dataType := entity.InferSystemSettingDataType(varName)
 	newSetting := &entity.SystemSettings{
 		Name:     varName,
 		Value:    varValue,
 		Source:   "admin",
 		DataType: dataType,
 	}
-	if err = common.ValidateSystemSettingValue(*newSetting, varValue); err != nil {
+	if err = entity.ValidateSystemSettingValue(*newSetting, varValue); err != nil {
 		return err
 	}
-	return s.systemSettingsDAO.Create(newSetting)
+	return s.systemSettingsDAO.Create(ctx, db, newSetting)
 }
 
 // Config methods
@@ -1548,7 +1134,10 @@ func (s *Service) SetVariable(varName, varValue string) error {
 // ListAllConfigs list all configs
 // Returns all service configurations from the config file
 func (s *Service) ListAllConfigs() ([]map[string]interface{}, error) {
-	result := server.GetAllConfigs()
+	result, err := server.GetAllConfigs()
+	if err != nil {
+		return nil, err
+	}
 	return result, nil
 }
 
@@ -1558,18 +1147,20 @@ func (s *Service) ListAllConfigs() ([]map[string]interface{}, error) {
 func (s *Service) ListEnvironments() ([]map[string]interface{}, error) {
 	result := make([]map[string]interface{}, 0)
 
+	globalConfig := server.GetConfig()
+
 	// DOC_ENGINE
-	docEngine := os.Getenv("DOC_ENGINE")
+	docEngine := globalConfig.GetEnvDocumentEngineType()
 	if docEngine == "" {
 		docEngine = "elasticsearch"
 	}
 	result = append(result, map[string]interface{}{
-		"env":   "DOC_ENGINE",
+		"env":   "DOCUMENT_ENGINE",
 		"value": docEngine,
 	})
 
 	// DEFAULT_SUPERUSER_EMAIL
-	defaultSuperuserEmail := os.Getenv("DEFAULT_SUPERUSER_EMAIL")
+	defaultSuperuserEmail := globalConfig.GetEnvDefaultSuperUserEmail()
 	if defaultSuperuserEmail == "" {
 		defaultSuperuserEmail = "admin@ragflow.io"
 	}
@@ -1579,17 +1170,17 @@ func (s *Service) ListEnvironments() ([]map[string]interface{}, error) {
 	})
 
 	// DB_TYPE
-	dbType := os.Getenv("DB_TYPE")
+	dbType := globalConfig.GetEnvDatabaseType()
 	if dbType == "" {
 		dbType = "mysql"
 	}
 	result = append(result, map[string]interface{}{
-		"env":   "DB_TYPE",
+		"env":   "DATABASE",
 		"value": dbType,
 	})
 
 	// DEVICE
-	device := os.Getenv("DEVICE")
+	device := globalConfig.GetEnvDeviceType()
 	if device == "" {
 		device = "cpu"
 	}
@@ -1599,9 +1190,9 @@ func (s *Service) ListEnvironments() ([]map[string]interface{}, error) {
 	})
 
 	// STORAGE_IMPL
-	storageImpl := os.Getenv("STORAGE_IMPL")
+	storageImpl := globalConfig.GetEnvStorageType()
 	if storageImpl == "" {
-		storageImpl = "MINIO"
+		storageImpl = "minio"
 	}
 	result = append(result, map[string]interface{}{
 		"env":   "STORAGE_IMPL",
@@ -1614,54 +1205,124 @@ func (s *Service) ListEnvironments() ([]map[string]interface{}, error) {
 // Version methods
 
 // GetVersion get RAGFlow version
-func (s *Service) GetVersion() string {
-	return utility.GetRAGFlowVersion()
+func (s *Service) GetVersion() (string, string) {
+	return common.GetRAGFlowVersion(), common.GetRAGFlowType()
 }
 
 // Sandbox methods
 
 // ListSandboxProviders list sandbox providers
 func (s *Service) ListSandboxProviders() ([]map[string]interface{}, error) {
-	// TODO: Implement with sandbox manager
-	return []map[string]interface{}{}, nil
+	return sandbox.ListProviders(), nil
 }
 
 // GetSandboxProviderSchema get sandbox provider schema
 func (s *Service) GetSandboxProviderSchema(providerID string) (map[string]interface{}, error) {
-	// TODO: Implement with sandbox manager
-	return map[string]interface{}{}, nil
+	schema, err := sandbox.ConfigSchema(providerID)
+	if err != nil {
+		return nil, common.NewCodedError(common.CodeBadRequest, err.Error())
+	}
+	return schema, nil
 }
 
 // GetSandboxConfig get sandbox config
-func (s *Service) GetSandboxConfig() (map[string]interface{}, error) {
-	// TODO: Implement with sandbox manager
-	return map[string]interface{}{}, nil
+func (s *Service) GetSandboxConfig(ctx context.Context, providerType string) (map[string]interface{}, error) {
+	settings, err := s.systemSettingsDAO.GetByNamePrefix(ctx, dao.DB, "sandbox.")
+	if err != nil {
+		return nil, err
+	}
+
+	values := make(map[string]string, len(settings))
+	for _, setting := range settings {
+		if _, exists := values[setting.Name]; exists {
+			return nil, fmt.Errorf("duplicate sandbox setting: %s", setting.Name)
+		}
+		values[setting.Name] = setting.Value
+	}
+	if providerType == "" {
+		providerType = "self_managed"
+		if value, exists := values["sandbox.provider_type"]; exists {
+			providerType = value
+		}
+	}
+	schema, err := sandbox.ConfigSchema(providerType)
+	if err != nil {
+		return nil, common.NewCodedError(common.CodeBadRequest, err.Error())
+	}
+
+	raw := values["sandbox."+providerType]
+	var config map[string]interface{}
+	if raw != "" {
+		var value interface{}
+		if err := json.Unmarshal([]byte(raw), &value); err != nil {
+			config = nil
+		} else if value == nil {
+			return nil, common.NewCodedError(common.CodeBadRequest,
+				fmt.Sprintf("sandbox.%s must contain a JSON object", providerType))
+		} else if object, ok := value.(map[string]interface{}); ok {
+			config = object
+		} else {
+			return nil, common.NewCodedError(common.CodeBadRequest,
+				fmt.Sprintf("sandbox.%s must contain a JSON object", providerType))
+		}
+	}
+	if len(config) == 0 {
+		config = make(map[string]interface{})
+		for name, field := range schema {
+			fieldSchema, ok := field.(map[string]any)
+			if !ok {
+				continue
+			}
+			if fieldSchema["readonly"] == true {
+				continue
+			}
+			if value, ok := fieldSchema["default"]; ok && value != nil {
+				config[name] = value
+			}
+		}
+	}
+	return map[string]interface{}{"provider_type": providerType, "config": config}, nil
 }
 
 // SetSandboxConfig set sandbox config
-func (s *Service) SetSandboxConfig(providerType string, config map[string]interface{}, setActive bool) (map[string]interface{}, error) {
-	// TODO: Implement with sandbox manager
-	return map[string]interface{}{
-		"provider_type": providerType,
-		"config":        config,
-		"set_active":    setActive,
-	}, nil
+func (s *Service) SetSandboxConfig(ctx context.Context, providerType string, config map[string]interface{}, setActive bool) (map[string]interface{}, error) {
+	if config == nil {
+		return nil, common.NewCodedError(common.CodeBadRequest, "config must be a JSON object")
+	}
+	if err := sandbox.ValidateConfig(providerType, config); err != nil {
+		return nil, common.NewCodedError(common.CodeBadRequest, err.Error())
+	}
+	encoded, err := json.Marshal(config)
+	if err != nil {
+		return nil, common.NewCodedError(common.CodeBadRequest, fmt.Sprintf("invalid sandbox configuration: %v", err))
+	}
+	err = s.systemSettingsDAO.Transaction(ctx, dao.DB, func(tx *gorm.DB) error {
+		if setActive {
+			if err := s.setVariable(ctx, tx, "sandbox.provider_type", providerType); err != nil {
+				return err
+			}
+		}
+		return s.setVariable(ctx, tx, "sandbox."+providerType, string(encoded))
+	})
+	if err != nil {
+		return nil, err
+	}
+	return map[string]interface{}{"provider_type": providerType, "config": config}, nil
 }
 
 // TestSandboxConnection test sandbox connection
-func (s *Service) TestSandboxConnection(providerType string, config map[string]interface{}) (map[string]interface{}, error) {
-	// TODO: Implement with sandbox manager
-	return map[string]interface{}{
-		"provider_type": providerType,
-		"config":        config,
-		"connected":     true,
-	}, nil
+func (s *Service) TestSandboxConnection(ctx context.Context, providerType string, config map[string]interface{}) (map[string]interface{}, error) {
+	result, err := sandbox.TestConnection(ctx, providerType, config)
+	if err != nil {
+		return nil, common.NewCodedError(common.CodeBadRequest, err.Error())
+	}
+	return result, nil
 }
 
 var heartBeatCount int64 = 0
 
 // HandleHeartbeat handle heartbeat
-func (s *Service) HandleHeartbeat(message *common.BaseMessage) (common.ErrorCode, string) {
+func (s *Service) HandleHeartbeat(message *common.BaseMessage) (common.ErrorCode, map[string]interface{}, string) {
 	heartBeatCount++
 
 	status := &common.BaseMessage{
@@ -1673,17 +1334,136 @@ func (s *Service) HandleHeartbeat(message *common.BaseMessage) (common.ErrorCode
 		Timestamp:  message.Timestamp,
 		Ext:        message.Ext,
 	}
-	GlobalServerStore.UpdateServerInfo(message.ServerName, status)
-	return common.CodeLicenseValid, ""
+	return UpdateServer(message.ServerName, status)
 }
 
-// InitDefaultAdmin initialize default admin user
-// This matches Python's init_default_admin behavior
+// adminBootstrapPasswordFile is where a generated first-superuser password is
+// stored when neither DEFAULT_SUPERUSER_PASSWORD nor ADMIN_DEFAULT_PASSWORD
+// is set. docker/.env documents this path on the container logs volume.
+const adminBootstrapPasswordFile = "logs/admin_bootstrap_password.txt"
+
+// configuredSuperuserNickname returns DEFAULT_SUPERUSER_NICKNAME when it is
+// non-empty after trim, and "admin" otherwise. The unset default matches
+// Python's init_default_admin.
+func configuredSuperuserNickname() string {
+	if nickname := strings.TrimSpace(common.GetEnv(common.EnvDefaultSuperuserNickname)); nickname != "" {
+		return nickname
+	}
+	return "admin"
+}
+
+// configuredSuperuserEmail returns DEFAULT_SUPERUSER_EMAIL when it is
+// non-empty after trim, and "admin@ragflow.io" otherwise. The unset default
+// matches Python's init_default_admin.
+func configuredSuperuserEmail() string {
+	if email := strings.TrimSpace(common.GetEnv(common.EnvDefaultSuperuserEmail)); email != "" {
+		return email
+	}
+	return "admin@ragflow.io"
+}
+
+// configuredSuperuserPassword reads the password for a new superuser.
+// DEFAULT_SUPERUSER_PASSWORD is canonical. ADMIN_DEFAULT_PASSWORD is used
+// when the canonical name is empty. The boolean is false when both are empty.
+func configuredSuperuserPassword() (string, bool) {
+	if password := strings.TrimSpace(common.GetEnv(common.EnvDefaultSuperuserPassword)); password != "" {
+		return password, true
+	}
+	if password := strings.TrimSpace(common.GetEnv(common.EnvAdminDefaultPassword)); password != "" {
+		return password, true
+	}
+	return "", false
+}
+
+// superuserPasswordForNewAdmin returns the configured password, or a generated
+// password written once to adminBootstrapPasswordFile. It does not fall back
+// to a public default. A write failure refuses creation of the first superuser.
+func superuserPasswordForNewAdmin() (string, error) {
+	if password, ok := configuredSuperuserPassword(); ok {
+		return password, nil
+	}
+	password, err := bootstrapSuperuserPassword(adminBootstrapPasswordFile)
+	if err != nil {
+		return "", fmt.Errorf("refuse to create the first superuser: %w", err)
+	}
+	return password, nil
+}
+
+func bootstrapSuperuserPassword(path string) (string, error) {
+	existing, err := readBootstrapPassword(path)
+	if err != nil {
+		return "", err
+	}
+	if existing != "" {
+		return existing, nil
+	}
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return "", fmt.Errorf("replace empty bootstrap password file: %w", err)
+	}
+
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", fmt.Errorf("generate bootstrap password: %w", err)
+	}
+	password := hex.EncodeToString(buf)
+	if err := writeBootstrapPassword(path, password); err != nil {
+		if stored, readErr := readBootstrapPassword(path); readErr == nil && stored != "" {
+			return stored, nil
+		}
+		return "", err
+	}
+	common.Info("Wrote generated superuser password", zap.String("file", path))
+	return password, nil
+}
+
+func readBootstrapPassword(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", nil
+		}
+		return "", fmt.Errorf("read bootstrap password: %w", err)
+	}
+	return strings.TrimSpace(string(data)), nil
+}
+
+func writeBootstrapPassword(path, password string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("create bootstrap password directory: %w", err)
+	}
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return fmt.Errorf("write bootstrap password: %w", err)
+	}
+	remove := true
+	defer func() {
+		_ = file.Close()
+		if remove {
+			_ = os.Remove(path)
+		}
+	}()
+	if err := file.Chmod(0o600); err != nil {
+		return fmt.Errorf("restrict bootstrap password file: %w", err)
+	}
+	if _, err := file.WriteString(password + "\n"); err != nil {
+		return fmt.Errorf("write bootstrap password: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("write bootstrap password: %w", err)
+	}
+	remove = false
+	return nil
+}
+
+// InitDefaultAdmin creates the first superuser when none is active.
+// When DEFAULT_SUPERUSER_NICKNAME and DEFAULT_SUPERUSER_EMAIL are unset,
+// the nickname and email still match Python's init_default_admin
+// ("admin" and "admin@ragflow.io"). The password path does not: it uses
+// DEFAULT_SUPERUSER_PASSWORD or ADMIN_DEFAULT_PASSWORD, or a generated
+// secret, and it does not use Python's literal "admin".
 func (s *Service) InitDefaultAdmin() error {
-	// Default superuser settings (matching Python's DEFAULT_SUPERUSER_* defaults)
-	defaultNickname := "admin"
-	defaultEmail := "admin@ragflow.io"
-	defaultPassword := "admin"
+	defaultNickname := configuredSuperuserNickname()
+	defaultEmail := configuredSuperuserEmail()
 
 	// Query superusers
 	var users []*entity.User
@@ -1693,8 +1473,13 @@ func (s *Service) InitDefaultAdmin() error {
 	}
 
 	if len(users) == 0 {
-		userID := utility.GenerateToken()
-		accessToken := utility.GenerateToken()
+		defaultPassword, err := superuserPasswordForNewAdmin()
+		if err != nil {
+			return err
+		}
+
+		userID := common.GenerateToken()
+		accessToken := common.GenerateToken()
 		status := "1"
 		loginChannel := "password"
 		isSuperuser := true
@@ -1721,11 +1506,11 @@ func (s *Service) InitDefaultAdmin() error {
 			IsSuperuser:     &isSuperuser,
 		}
 
-		if err := dao.DB.Create(user).Error; err != nil {
+		if err = dao.DB.Create(user).Error; err != nil {
 			return fmt.Errorf("can't init admin: %w", err)
 		}
 
-		if err := s.addTenantForAdmin(userID, defaultNickname); err != nil {
+		if err = s.addTenantForAdmin(userID, defaultNickname); err != nil {
 			return fmt.Errorf("failed to add tenant for admin: %w", err)
 		}
 
@@ -1749,7 +1534,7 @@ func (s *Service) InitDefaultAdmin() error {
 				if user.Nickname != "" {
 					nickname = user.Nickname
 				}
-				if err := s.addTenantForAdmin(user.ID, nickname); err != nil {
+				if err = s.addTenantForAdmin(user.ID, nickname); err != nil {
 					return err
 				}
 			}
@@ -1765,14 +1550,17 @@ func (s *Service) InitDefaultAdmin() error {
 func (s *Service) addTenantForAdmin(userID, nickname string) error {
 	status := "1"
 	role := "owner"
-	tenantName := nickname + "'s Kingdom"
+	tenantName := utility.TruncateRunes(nickname+"'s Kingdom", common.TenantNameLimit)
 
 	tenant := &entity.Tenant{
 		ID:   userID,
 		Name: &tenantName,
 	}
+	if err := dao.ApplyDefaultTenantInviteEnabled(context.Background(), dao.DB, tenant); err != nil {
+		return fmt.Errorf("failed to initialize tenant invitation setting: %w", err)
+	}
 
-	if err := dao.DB.Create(tenant).Error; err != nil {
+	if err := dao.NewTenantDAO().Create(context.Background(), dao.DB, tenant); err != nil {
 		return err
 	}
 
@@ -1785,18 +1573,6 @@ func (s *Service) addTenantForAdmin(userID, nickname string) error {
 	}
 
 	return dao.DB.Create(userTenant).Error
-}
-
-// ListAllModels list all models
-func (s *Service) ListAllModels(pageIndex, pageSize int) ([]map[string]interface{}, error) {
-	models, err := dao.GetModelProviderManager().ListAllModels()
-	if err != nil {
-		return nil, err
-	}
-	if pageSize > 0 && pageIndex >= 0 && pageIndex*pageSize < len(models) {
-		return models[pageIndex*pageSize : (pageIndex+1)*pageSize], nil
-	}
-	return models, nil
 }
 
 func (s *Service) GetModelByModelName(modelName string) (*modelModule.Model, error) {

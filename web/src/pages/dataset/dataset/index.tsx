@@ -4,6 +4,7 @@ import {
 } from '@/components/bulk-operate-bar';
 import { FileUploadDialog } from '@/components/file-upload-dialog';
 import ListFilterBar from '@/components/list-filter-bar';
+import { PrivilegeManagementDialog } from '@/ee/components/privilege-management/privilege-management-dialog';
 import { RenameDialog } from '@/components/rename-dialog';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader } from '@/components/ui/card';
@@ -11,15 +12,16 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
-  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
+import { useDatasetEditButtonDisabled } from '@/ee/hooks/logic-hooks/use-permission';
+import { useGoToPreviousPageOnEmpty } from '@/hooks/logic-hooks';
+import { useClearSelectionOnPageChange } from '@/hooks/logic-hooks/use-clear-selection-on-page-change';
 import {
   useRowSelection,
   useSelectedIds,
 } from '@/hooks/logic-hooks/use-row-selection';
 import { useFetchDocumentList } from '@/hooks/use-document-request';
-import { useFetchKnowledgeBaseConfiguration } from '@/hooks/use-knowledge-request';
 import { LucidePlus } from 'lucide-react';
 import { useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -27,24 +29,29 @@ import { MetadataType } from '../components/metedata/constant';
 import { useManageMetadata } from '../components/metedata/hooks/use-manage-modal';
 import { ManageMetadataModal } from '../components/metedata/manage-modal';
 import { useKnowledgeBaseContext } from '../contexts/knowledge-base-context';
+import { CancelParsingDropdown } from './cancel-parsing-dropdown';
 import { DatasetTable } from './dataset-table';
-import Generate from './generate-button/generate';
-import { ReparseDialog } from './reparse-dialog';
 import { useBulkOperateDataset } from './use-bulk-operate-dataset';
 import { useCreateEmptyDocument } from './use-create-empty-document';
 import { useSelectDatasetFilters } from './use-select-filters';
+import {
+  ShowPrivilegeModalContext,
+  useShowPrivilegeDialog,
+} from '@/ee/pages/dataset/dataset/use-show-privilege-dialog';
 import { useHandleUploadDocument } from './use-upload-document';
 
 export default function Dataset() {
+  const datasetEditButtonDisabled = useDatasetEditButtonDisabled();
+
   const { t } = useTranslation();
+  const { knowledgeBase } = useKnowledgeBaseContext();
   const {
     documentUploadVisible,
     hideDocumentUploadModal,
     showDocumentUploadModal,
     onDocumentUploadOk,
     documentUploadLoading,
-  } = useHandleUploadDocument();
-  const { knowledgeBase } = useKnowledgeBaseContext();
+  } = useHandleUploadDocument(knowledgeBase?.pipeline_id);
   const {
     searchString,
     documents,
@@ -57,7 +64,7 @@ export default function Dataset() {
     checkValue,
   } = useFetchDocumentList();
 
-  const { data: dataSetData } = useFetchKnowledgeBaseConfiguration();
+  useGoToPreviousPageOnEmpty(documents?.length, loading);
 
   const { filters, onOpenChange, filterGroup } = useSelectDatasetFilters();
 
@@ -81,19 +88,28 @@ export default function Dataset() {
     checkValue(filters);
   }, [filters]);
 
-  const { rowSelection, rowSelectionIsEmpty, setRowSelection, selectedCount } =
-    useRowSelection();
+  const {
+    rowSelection,
+    rowSelectionIsEmpty,
+    setRowSelection,
+    selectedCount,
+    clearRowSelection,
+  } = useRowSelection();
+
+  useClearSelectionOnPageChange(pagination, clearRowSelection);
 
   const {
-    chunkNum,
-    list,
-    visible: reparseDialogVisible,
-    hideModal: hideReparseDialogModal,
-    handleRunClick: handleOperationIconClick,
-  } = useBulkOperateDataset({
+    handShowPrivilegeModal,
+    hidePrivilegeModal,
+    privilegeModal,
+    recordWithSourceType,
+  } = useShowPrivilegeDialog();
+
+  const { list } = useBulkOperateDataset({
     documents,
     rowSelection,
     setRowSelection,
+    handShowPrivilegeModal,
   });
 
   const { selectedIds: selectedRowKeys } = useSelectedIds(
@@ -120,9 +136,6 @@ export default function Dataset() {
           <div className="text-base font-normal">
             {t('knowledgeDetails.metadata.manageMetadata')}
           </div>
-          {/* <div className="text-sm text-text-secondary">
-            {t('knowledgeDetails.metadata.manageMetadataForDataset')}
-          </div> */}
         </div>
       ),
       documentIds: selectedRowKeys,
@@ -164,56 +177,26 @@ export default function Dataset() {
               </p>
             </div>
           }
-          preChildren={<Generate disabled={!(dataSetData.chunk_count > 0)} />}
-          // preChildren={
-          //   <Button
-          //     variant={'ghost'}
-          //     className="border border-border-button"
-          //     onClick={() =>
-          //       showManageMetadataModal({
-          //         type: MetadataType.Manage,
-          //         isCanAdd: false,
-          //         isEditField: false,
-          //         isDeleteSingleValue: true,
-          //         title: (
-          //           <div className="flex flex-col gap-2">
-          //             <div className="text-base font-normal">
-          //               {t('knowledgeDetails.metadata.manageMetadata')}
-          //             </div>
-          //             <div className="text-sm text-text-secondary">
-          //               {t(
-          //                 'knowledgeDetails.metadata.manageMetadataForDataset',
-          //               )}
-          //             </div>
-          //           </div>
-          //         ),
-          //       })
-          //     }
-          //   >
-          //     <div className="flex gap-1 items-center">
-          //       <Pen size={14} />
-          //       {t('knowledgeDetails.metadata.metadata')}
-          //     </div>
-          //   </Button>
-          // }
         >
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button size="default">
-                <LucidePlus />
-                {t('knowledgeDetails.addFile')}
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent className="w-auto min-w-40" align="end">
-              <DropdownMenuItem onClick={showDocumentUploadModal}>
-                {t('fileManager.uploadFile')}
-              </DropdownMenuItem>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem onClick={showCreateModal}>
-                {t('knowledgeDetails.emptyFiles')}
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
+          <div className="flex items-center gap-4">
+            <CancelParsingDropdown />
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button size="default" disabled={datasetEditButtonDisabled}>
+                  <LucidePlus />
+                  {t('knowledgeDetails.addFile')}
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent className="w-auto min-w-40" align="end">
+                <DropdownMenuItem onClick={showDocumentUploadModal}>
+                  {t('fileManager.uploadFile')}
+                </DropdownMenuItem>
+                <DropdownMenuItem onClick={showCreateModal}>
+                  {t('knowledgeDetails.emptyFiles')}
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
         </ListFilterBar>
 
         {rowSelectionIsEmpty || (
@@ -226,15 +209,18 @@ export default function Dataset() {
       </CardHeader>
 
       <CardContent className="px-5 py-0">
-        <DatasetTable
-          documents={documents}
-          pagination={pagination}
-          setPagination={setPagination}
-          rowSelection={rowSelection}
-          setRowSelection={setRowSelection}
-          showManageMetadataModal={showManageMetadataModal}
-          loading={loading}
-        />
+        <ShowPrivilegeModalContext.Provider value={{ handShowPrivilegeModal }}>
+          <DatasetTable
+            documents={documents}
+            pagination={pagination}
+            setPagination={setPagination}
+            rowSelection={rowSelection}
+            setRowSelection={setRowSelection}
+            showManageMetadataModal={showManageMetadataModal}
+            loading={loading}
+            bulkOperateBarVisible={!rowSelectionIsEmpty}
+          ></DatasetTable>
+        </ShowPrivilegeModalContext.Provider>
 
         {documentUploadVisible && (
           <FileUploadDialog
@@ -285,20 +271,15 @@ export default function Dataset() {
             otherData={metadataConfig.record}
           />
         )}
-        {reparseDialogVisible && (
-          <ReparseDialog
-            hidden={
-              chunkNum === 0 && !knowledgeBase?.parser_config?.enable_metadata
-            }
-            // hidden={false}
-            enable_metadata={knowledgeBase?.parser_config?.enable_metadata}
-            handleOperationIconClick={handleOperationIconClick}
-            chunk_num={chunkNum}
-            visible={reparseDialogVisible}
-            hideModal={hideReparseDialogModal}
-          ></ReparseDialog>
-        )}
       </CardContent>
+      {/* </section> */}
+      {privilegeModal && (
+        <PrivilegeManagementDialog
+          hideModal={hidePrivilegeModal}
+          initialValues={recordWithSourceType}
+        ></PrivilegeManagementDialog>
+      )}
+      {/* </> */}
     </Card>
   );
 }

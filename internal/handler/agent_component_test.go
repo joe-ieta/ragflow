@@ -17,6 +17,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http/httptest"
@@ -24,10 +25,13 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 
 	_ "ragflow/internal/agent/component" // registers the production factory
+	agentruntime "ragflow/internal/agent/runtime"
 	"ragflow/internal/dao"
 	"ragflow/internal/entity"
+	"ragflow/internal/permission"
 )
 
 // componentCtx builds a Gin context for one of the
@@ -43,12 +47,15 @@ func componentCtx(t *testing.T, method, path, body string) (*gin.Context, *httpt
 		c.Request.Header.Set("Content-Type", "application/json")
 	}
 	c.Set("user", &entity.User{ID: "u-1"})
+	// The auth middleware attaches the permission subject in production; the
+	// enterprise policy needs the tenant from it, so mirror that here.
+	c.Request = c.Request.WithContext(permission.WithIdentity(
+		c.Request.Context(), "u-1", "u-1"))
 	return c, w
 }
 
 // beginCanvas returns a UserCanvas whose DSL has a single Begin
-// component with both an input_form and a params block. Used for
-// happy-path tests.
+// component with a params block. Used for happy-path tests.
 func beginCanvas() *entity.UserCanvas {
 	return &entity.UserCanvas{
 		ID: "c1",
@@ -59,9 +66,9 @@ func beginCanvas() *entity.UserCanvas {
 						"component_name": "Begin",
 						"params": map[string]any{
 							"mode": "Manual",
-						},
-						"input_form": map[string]any{
-							"query": map[string]any{"type": "string"},
+							"inputs": map[string]any{
+								"query": map[string]any{"type": "string"},
+							},
 						},
 					},
 				},
@@ -99,6 +106,61 @@ func TestGetComponentInputForm_HappyPath(t *testing.T) {
 	}
 	if q["type"] != "string" {
 		t.Errorf("data.query.type = %v, want string", q["type"])
+	}
+}
+
+func TestGetComponentInputForm_ExeSQLDynamicInputForm(t *testing.T) {
+	cv := &entity.UserCanvas{
+		ID: "c1",
+		DSL: map[string]any{
+			"components": map[string]any{
+				"exesql:0": map[string]any{
+					"obj": map[string]any{
+						"component_name": "ExeSQL",
+						"params": map[string]any{
+							"database": "demo",
+							"username": "root",
+							"host":     "127.0.0.1",
+							"port":     float64(3306),
+							"password": "secret",
+							"top_n":    float64(50),
+						},
+					},
+				},
+			},
+		},
+	}
+	h := &AgentHandler{loader: &fakeCanvasLoader{canvas: cv}}
+
+	c, w := componentCtx(t, "GET", "/api/v1/agents/c1/components/exesql:0/input-form", "")
+	c.Params = gin.Params{
+		{Key: "canvas_id", Value: "c1"},
+		{Key: "component_id", Value: "exesql:0"},
+	}
+	h.GetComponentInputForm(c)
+
+	if w.Code != 200 {
+		t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
+	}
+	var env struct {
+		Code int                    `json:"code"`
+		Data map[string]interface{} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+		t.Fatalf("decode: %v (body=%s)", err, w.Body.String())
+	}
+	if env.Code != 0 {
+		t.Fatalf("code = %d, want 0; body=%s", env.Code, w.Body.String())
+	}
+	sql, ok := env.Data["sql"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("data.sql = %v, want a map", env.Data["sql"])
+	}
+	if sql["name"] != "SQL" {
+		t.Errorf("data.sql.name = %v, want SQL", sql["name"])
+	}
+	if sql["type"] != "line" {
+		t.Errorf("data.sql.type = %v, want line", sql["type"])
 	}
 }
 
@@ -147,10 +209,11 @@ func TestGetComponentInputForm_NoInputForm(t *testing.T) {
 		ID: "c1",
 		DSL: map[string]any{
 			"components": map[string]any{
-				"answer": map[string]any{
+				"message": map[string]any{
 					"obj": map[string]any{
-						"component_name": "Answer",
-						// no input_form
+						"component_name": "Message",
+						// no params.inputs
+						"params": map[string]any{"text": "hello"},
 					},
 				},
 			},
@@ -158,10 +221,10 @@ func TestGetComponentInputForm_NoInputForm(t *testing.T) {
 	}
 	h := &AgentHandler{loader: &fakeCanvasLoader{canvas: cv}}
 
-	c, w := componentCtx(t, "GET", "/api/v1/agents/c1/components/answer/input-form", "")
+	c, w := componentCtx(t, "GET", "/api/v1/agents/c1/components/message/input-form", "")
 	c.Params = gin.Params{
 		{Key: "canvas_id", Value: "c1"},
-		{Key: "component_id", Value: "answer"},
+		{Key: "component_id", Value: "message"},
 	}
 	h.GetComponentInputForm(c)
 
@@ -169,8 +232,8 @@ func TestGetComponentInputForm_NoInputForm(t *testing.T) {
 	if code != 102 {
 		t.Errorf("code = %d, want 102; msg=%q", code, msg)
 	}
-	if !strings.Contains(msg, "no input_form") {
-		t.Errorf("msg = %q, want 'no input_form'", msg)
+	if !strings.Contains(msg, "no params.inputs") {
+		t.Errorf("msg = %q, want 'no params.inputs'", msg)
 	}
 }
 
@@ -207,6 +270,278 @@ func TestDebugComponent_HappyPath_Begin(t *testing.T) {
 	}
 	if env.Data["query"] != "hello world" {
 		t.Errorf("data.query = %v, want 'hello world'", env.Data["query"])
+	}
+}
+
+type sysEchoComponent struct{}
+
+func (s *sysEchoComponent) Invoke(ctx context.Context, _ *gorm.DB, _ map[string]any) (map[string]any, error) {
+	state, err := agentruntime.GetStateFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"query":     state.Sys["query"],
+		"tenant_id": state.Sys["tenant_id"],
+		"user_id":   state.Sys["user_id"],
+		"canvas_id": state.Sys["canvas_id"],
+	}, nil
+}
+
+func TestDebugComponent_SeedsSysInputsIntoCanvasState(t *testing.T) {
+	origFactory := agentruntime.DefaultFactory()
+	agentruntime.SetDefaultFactory(func(name string, _ map[string]any) (agentruntime.Component, error) {
+		if name != "Probe" {
+			return nil, errors.New("unexpected component name: " + name)
+		}
+		return &sysEchoComponent{}, nil
+	})
+	t.Cleanup(func() { agentruntime.SetDefaultFactory(origFactory) })
+
+	cv := &entity.UserCanvas{
+		ID: "c1",
+		DSL: map[string]any{
+			"components": map[string]any{
+				"probe": map[string]any{
+					"obj": map[string]any{
+						"component_name": "Probe",
+						"params":         map[string]any{},
+					},
+				},
+			},
+		},
+	}
+	h := &AgentHandler{loader: &fakeCanvasLoader{canvas: cv}}
+
+	body := `{"params":{"sys.query":{"value":"hello sys"},"sys.user_id":{"value":"attacker"},"sys.canvas_id":{"value":"other-canvas"}}}`
+	c, w := componentCtx(t, "POST", "/api/v1/agents/c1/components/probe/debug", body)
+	c.Params = gin.Params{
+		{Key: "canvas_id", Value: "c1"},
+		{Key: "component_id", Value: "probe"},
+	}
+	h.DebugComponent(c)
+
+	if w.Code != 200 {
+		t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
+	}
+	var env struct {
+		Code int                    `json:"code"`
+		Data map[string]interface{} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+		t.Fatalf("decode: %v (body=%s)", err, w.Body.String())
+	}
+	if env.Data["query"] != "hello sys" {
+		t.Fatalf("data.query = %v, want 'hello sys'", env.Data["query"])
+	}
+	if env.Data["user_id"] != "u-1" {
+		t.Errorf("data.user_id = %v, want authenticated caller u-1", env.Data["user_id"])
+	}
+	if env.Data["canvas_id"] != "c1" {
+		t.Errorf("data.canvas_id = %v, want loaded canvas c1", env.Data["canvas_id"])
+	}
+}
+
+// templateEchoComponent resolves a template from its params against the
+// CanvasState carried on the invoke context. It pins the debug endpoint's
+// cpn@param -> state.Outputs seeding: without it, ResolveTemplate returns
+// "Can't find variable".
+type templateEchoComponent struct{ template string }
+
+func (c *templateEchoComponent) Invoke(ctx context.Context, _ *gorm.DB, _ map[string]any) (map[string]any, error) {
+	state, err := agentruntime.GetStateFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	resolved, err := agentruntime.ResolveTemplate(c.template, state)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"content": resolved}, nil
+}
+
+// debugWithTemplate runs the DebugComponent endpoint against a Probe
+// component whose params.template is `template`, and returns the decoded
+// response data map.
+func debugWithTemplate(t *testing.T, template, body string) map[string]interface{} {
+	t.Helper()
+
+	origFactory := agentruntime.DefaultFactory()
+	agentruntime.SetDefaultFactory(func(name string, params map[string]any) (agentruntime.Component, error) {
+		if name != "Probe" {
+			return nil, errors.New("unexpected component name: " + name)
+		}
+		tpl, _ := params["template"].(string)
+		return &templateEchoComponent{template: tpl}, nil
+	})
+	t.Cleanup(func() { agentruntime.SetDefaultFactory(origFactory) })
+
+	cv := &entity.UserCanvas{
+		ID: "c1",
+		DSL: map[string]any{
+			"components": map[string]any{
+				"probe": map[string]any{
+					"obj": map[string]any{
+						"component_name": "Probe",
+						"params":         map[string]any{"template": template},
+					},
+				},
+			},
+		},
+	}
+	h := &AgentHandler{loader: &fakeCanvasLoader{canvas: cv}}
+
+	c, w := componentCtx(t, "POST", "/api/v1/agents/c1/components/probe/debug", body)
+	c.Params = gin.Params{
+		{Key: "canvas_id", Value: "c1"},
+		{Key: "component_id", Value: "probe"},
+	}
+	h.DebugComponent(c)
+
+	if w.Code != 200 {
+		t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
+	}
+	var env struct {
+		Code int                    `json:"code"`
+		Data map[string]interface{} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+		t.Fatalf("decode: %v (body=%s)", err, w.Body.String())
+	}
+	if env.Code != 0 {
+		t.Fatalf("code = %d, want 0; body=%s", env.Code, w.Body.String())
+	}
+	return env.Data
+}
+
+func TestDebugComponent_SeedsRefInputsIntoCanvasState(t *testing.T) {
+	data := debugWithTemplate(t,
+		"{{Retrieval:FewLinesCry@formalized_content}}",
+		`{"params":{"Retrieval:FewLinesCry@formalized_content":{"value":"doc body"}}}`,
+	)
+	if data["content"] != "doc body" {
+		t.Fatalf("data.content = %v, want 'doc body'", data["content"])
+	}
+}
+
+func TestDebugComponent_SeedsDottedRefInputsIntoCanvasState(t *testing.T) {
+	data := debugWithTemplate(t,
+		"{{Retrieval:TwoWords@chunk.content}}",
+		`{"params":{"Retrieval:TwoWords@chunk.content":{"value":"nested hit"}}}`,
+	)
+	if data["content"] != "nested hit" {
+		t.Fatalf("data.content = %v, want 'nested hit'", data["content"])
+	}
+}
+
+func TestDebugComponent_MalformedRefKeyIsIgnored(t *testing.T) {
+	data := debugWithTemplate(t,
+		"{{ok@ref}}",
+		`{"params":{"@leading":{"value":"x"},"trailing@":{"value":"y"},"ok@ref":{"value":"z"}}}`,
+	)
+	if data["content"] != "z" {
+		t.Fatalf("data.content = %v, want 'z'", data["content"])
+	}
+}
+
+func TestDebugComponent_SeedsUserIDIntoCanvasState(t *testing.T) {
+	origFactory := agentruntime.DefaultFactory()
+	agentruntime.SetDefaultFactory(func(name string, _ map[string]any) (agentruntime.Component, error) {
+		if name != "Probe" {
+			return nil, errors.New("unexpected component name: " + name)
+		}
+		return &sysEchoComponent{}, nil
+	})
+	t.Cleanup(func() { agentruntime.SetDefaultFactory(origFactory) })
+
+	cv := &entity.UserCanvas{
+		ID: "c1",
+		DSL: map[string]any{
+			"components": map[string]any{
+				"probe": map[string]any{
+					"obj": map[string]any{
+						"component_name": "Probe",
+						"params":         map[string]any{},
+					},
+				},
+			},
+		},
+	}
+	h := &AgentHandler{loader: &fakeCanvasLoader{canvas: cv}}
+
+	// The body attempts to spoof sys.user_id; the authenticated caller
+	// identity must win so retrieval authorization cannot be bypassed.
+	body := `{"params":{"sys.user_id":{"value":"attacker-user"}}}`
+	c, w := componentCtx(t, "POST", "/api/v1/agents/c1/components/probe/debug", body)
+	c.Params = gin.Params{
+		{Key: "canvas_id", Value: "c1"},
+		{Key: "component_id", Value: "probe"},
+	}
+	h.DebugComponent(c)
+
+	if w.Code != 200 {
+		t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
+	}
+	var env struct {
+		Code int                    `json:"code"`
+		Data map[string]interface{} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+		t.Fatalf("decode: %v (body=%s)", err, w.Body.String())
+	}
+	if env.Data["user_id"] != "u-1" {
+		t.Fatalf("data.user_id = %v, want u-1", env.Data["user_id"])
+	}
+	if env.Data["tenant_id"] != "u-1" {
+		t.Fatalf("data.tenant_id = %v, want u-1", env.Data["tenant_id"])
+	}
+}
+
+func TestDebugComponent_RejectsSysTenantIDOverride(t *testing.T) {
+	origFactory := agentruntime.DefaultFactory()
+	agentruntime.SetDefaultFactory(func(name string, _ map[string]any) (agentruntime.Component, error) {
+		if name != "Probe" {
+			return nil, errors.New("unexpected component name: " + name)
+		}
+		return &sysEchoComponent{}, nil
+	})
+	t.Cleanup(func() { agentruntime.SetDefaultFactory(origFactory) })
+
+	cv := &entity.UserCanvas{
+		ID: "c1",
+		DSL: map[string]any{
+			"components": map[string]any{
+				"probe": map[string]any{
+					"obj": map[string]any{
+						"component_name": "Probe",
+						"params":         map[string]any{},
+					},
+				},
+			},
+		},
+	}
+	h := &AgentHandler{loader: &fakeCanvasLoader{canvas: cv}}
+
+	body := `{"params":{"sys.query":{"value":"hello sys"},"sys.tenant_id":{"value":"attacker-tenant"}}}`
+	c, w := componentCtx(t, "POST", "/api/v1/agents/c1/components/probe/debug", body)
+	c.Params = gin.Params{
+		{Key: "canvas_id", Value: "c1"},
+		{Key: "component_id", Value: "probe"},
+	}
+	h.DebugComponent(c)
+
+	if w.Code != 200 {
+		t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
+	}
+	var env struct {
+		Code int                    `json:"code"`
+		Data map[string]interface{} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+		t.Fatalf("decode: %v (body=%s)", err, w.Body.String())
+	}
+	if env.Data["tenant_id"] != "u-1" {
+		t.Fatalf("data.tenant_id = %v, want u-1", env.Data["tenant_id"])
 	}
 }
 

@@ -11,6 +11,11 @@ NC='\033[0m' # No Color
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$SCRIPT_DIR"
 
+# EE (enterprise) build extensions - sourced so the OSS body below stays
+# untouched and merge conflicts against the EE branch are limited to this
+# single line plus the guarded hook call inside run_native_integration_tests.
+[[ -f "${SCRIPT_DIR}/build_ee.sh" ]] && source "${SCRIPT_DIR}/build_ee.sh"
+
 # Build directories
 CPP_DIR="$PROJECT_ROOT/internal/binding/cpp"
 BUILD_DIR="$CPP_DIR/cmake-build-release"
@@ -20,22 +25,135 @@ RAGFLOW_CLI_BINARY="$PROJECT_ROOT/bin/ragflow-cli"
 # Strip symbols from Go binaries (set via --strip / -s)
 STRIP_SYMBOLS=""
 
+# Extra Go build tags appended to every build (comma separated). This tree
+# carries the enterprise sources, so RAGFLOW_GO_TAGS=ee selects them through the
+# //go:build ee constraints; without it the same command lines build the
+# community edition.
+EXTRA_GO_TAGS="${RAGFLOW_GO_TAGS:-}"
+GO_BUILD_TAGS="cgo,static,sonic"
+[ -n "$EXTRA_GO_TAGS" ] && GO_BUILD_TAGS="$GO_BUILD_TAGS,$EXTRA_GO_TAGS"
+# The go test calls below predate `go build`, so they spell tags both
+# comma-separated ("cgo,static") and space-separated ("cgo static
+# integration"). Both forms accept the extra tags, so keep one variant each.
+EXTRA_TAGS_COMMA=""
+EXTRA_TAGS_SPACE=""
+if [ -n "$EXTRA_GO_TAGS" ]; then
+    EXTRA_TAGS_COMMA=",$EXTRA_GO_TAGS"
+    EXTRA_TAGS_SPACE=" $EXTRA_GO_TAGS"
+fi
+
 # Native static library settings. These are the user-cache paths (~/ragflow-native-libs/).
 # If /opt/ragflow-native-libs/ exists (pre-seeded in CI runner image), it takes priority
-# and skips the network (download_deps.py) fallback.
+# and skips the network (download_dev_deps.py) fallback.
 SYSTEM_DEPS="/opt/ragflow-native-libs"
 
 # office_oxide native library settings — static linking
 OFFICE_OXIDE_PREFIX="${HOME}/ragflow-native-libs/office_oxide"
-OFFICE_OXIDE_VERSION="0.1.2"
+# Derived from go.mod (single source of truth: the Go module version). Matches
+# tools/scripts/download_dev_deps.py's office_oxide_url derivation. The pipeline exits 0
+# with an empty value when go.mod has no matching entry (no pipefail here), so
+# the empty case needs its own check: an empty version would slip past the
+# stale-lib comparison below and produce a broken .../lib/v link path.
+OFFICE_OXIDE_VERSION="$(grep -m1 -E '^[[:space:]]*github.com/yfedoseev/office_oxide/go[[:space:]]+v' "$PROJECT_ROOT/go.mod" | sed -E 's/.*v([0-9][^[:space:]]*).*/\1/')"
+if [ -z "$OFFICE_OXIDE_VERSION" ]; then
+    echo -e "${RED}Error: could not read office_oxide version from go.mod${NC}" >&2; exit 1
+fi
 
 # pdfium native library settings — static linking (kognitos/pdfium-static)
+# Pinned here (not grepped from the dev downloader) so build.sh stays tied to the
+# checked-out source tree and the Docker build needs no extra COPY of the script.
 PDFIUM_STATIC_PREFIX="${HOME}/ragflow-native-libs/pdfium-static"
 PDFIUM_STATIC_VERSION="7809"
 
 # pdf_oxide native library settings — static linking (go-ffi tarball)
 PDF_OXIDE_PREFIX="${HOME}/ragflow-native-libs/pdf_oxide"
-PDF_OXIDE_VERSION="0.3.67"
+PDF_OXIDE_VERSION="0.3.73"
+
+# onnxruntime native library settings — static linking for the in-process
+# (Go) DeepDoc backend. libonnxruntime*.a is linked into the server binary
+# (--undefined=OrtGetApiBase + --dynamic-list, no --whole-archive); OrtGetApiBase
+# is then resolved via dlopen(NULL) (the process-global symbol table, not the
+# executable's own path), so no libonnxruntime.so is needed at runtime.
+# Downloaded by tools/scripts/download_dev_deps.py into onnxruntime/static_lib.
+ONNXRUNTIME_STATIC_PREFIX="${HOME}/ragflow-native-libs/onnxruntime/static_lib"
+
+# ── target platform detection ──────────────────────────────────────────
+# Defaults to the build host (uname), overridable with RAGFLOW_TARGET_OS /
+# RAGFLOW_TARGET_ARCH for cross-baked dependency downloads. goos ∈ {linux,
+# darwin}; goarch ∈ {amd64, arm64}.
+TARGET_OS=""
+TARGET_ARCH=""
+detect_target_platform() {
+    TARGET_OS="${RAGFLOW_TARGET_OS:-$(uname -s)}"
+    TARGET_ARCH="${RAGFLOW_TARGET_ARCH:-$(uname -m)}"
+    case "$TARGET_OS" in
+        Linux)  TARGET_OS="linux" ;;
+        Darwin) TARGET_OS="darwin" ;;
+    esac
+    case "$TARGET_ARCH" in
+        x86_64|amd64) TARGET_ARCH="amd64" ;;
+        arm64|aarch64) TARGET_ARCH="arm64" ;;
+    esac
+    export TARGET_OS TARGET_ARCH
+}
+
+# Map the target platform to the release asset filename for each native lib.
+# These mirror tools/scripts/download_dev_deps.py's *_ASSETS maps and the
+# verified upstream release assets.
+office_oxide_asset() {
+    case "${TARGET_OS}_${TARGET_ARCH}" in
+        linux_amd64)  echo "native-linux-x86_64.tar.gz" ;;
+        linux_arm64)  echo "native-linux-aarch64.tar.gz" ;;
+        darwin_amd64) echo "native-macos-x86_64.tar.gz" ;;
+        darwin_arm64) echo "native-macos-aarch64.tar.gz" ;;
+    esac
+}
+pdfium_asset() {
+    case "${TARGET_OS}_${TARGET_ARCH}" in
+        linux_amd64)  echo "pdfium-linux-x64-static.tgz" ;;
+        linux_arm64)  echo "pdfium-linux-arm64-static.tgz" ;;
+        darwin_amd64) echo "pdfium-mac-x64-static.tgz" ;;
+        darwin_arm64) echo "pdfium-mac-arm64-static.tgz" ;;
+    esac
+}
+pdf_oxide_asset() {
+    case "${TARGET_OS}_${TARGET_ARCH}" in
+        linux_amd64)  echo "pdf_oxide-go-ffi-linux-amd64.tar.gz" ;;
+        linux_arm64)  echo "pdf_oxide-go-ffi-linux-arm64.tar.gz" ;;
+        darwin_amd64) echo "pdf_oxide-go-ffi-darwin-amd64.tar.gz" ;;
+        darwin_arm64) echo "pdf_oxide-go-ffi-darwin-arm64.tar.gz" ;;
+    esac
+}
+# Release target token of the ONNX Runtime zip published under
+# infiniflow/ragflow-build tag onnxruntime-v{version}: linux-x86_64,
+# linux-aarch64, osx-arm64, osx-universal (no osx-x86_64 is published —
+# Intel Macs use the universal archive). Mirrors download_dev_deps.py's
+# ort_target().
+ort_release_target() {
+    case "${TARGET_OS}_${TARGET_ARCH}" in
+        linux_amd64)  echo "linux-x86_64" ;;
+        linux_arm64)  echo "linux-aarch64" ;;
+        darwin_amd64) echo "osx-universal" ;;
+        darwin_arm64) echo "osx-arm64" ;;
+    esac
+}
+# Top-level dir prefix of the extracted ONNX Runtime static lib under
+# $ONNXRUNTIME_STATIC_PREFIX, e.g. onnxruntime-linux-x64-static_lib-.
+# download_dev_deps.py renames each release zip's top-level dir to
+# onnxruntime-<os>-<arch>-static_lib-<version>[-glibc2_28] (see its
+# ort_normalized_dir), so this prefix — plus the DeepDocORTVersion parsed
+# below — pins the dir we link. Keeping it platform-specific stops a shared
+# cache from linking an ORT built for another OS/arch. The arch token is not
+# GOARCH: Linux uses x64/aarch64, and macOS uses arm64 or universal (Intel Macs
+# share the universal archive — ragflow-build publishes no osx-x86_64).
+ort_static_lib_prefix() {
+    case "${TARGET_OS}_${TARGET_ARCH}" in
+        linux_amd64)  echo "onnxruntime-linux-x64-static_lib-" ;;
+        linux_arm64)  echo "onnxruntime-linux-aarch64-static_lib-" ;;
+        darwin_amd64) echo "onnxruntime-osx-universal-static_lib-" ;;
+        darwin_arm64) echo "onnxruntime-osx-arm64-static_lib-" ;;
+    esac
+}
 
 # Copy a dependency from the system pre-seed directory to the user cache.
 # Returns 0 if the dep was copied or already exists in cache, 1 otherwise.
@@ -57,6 +175,68 @@ _seed_from_system() {
         return 0
     fi
     echo "  ${dep_name} not found in system or user cache"
+    return 1
+}
+
+# ── cl100k_base BPE table ─────────────────────────────────────────────
+# internal/tokenizer loads this table from disk only (no network) and PANICS in
+# NumTokensFromString / TrimContentToTokenLimit when it is absent: a deployment
+# that forgot the file must not silently zero every token count (see
+# internal/tokenizer/bpe_loader.go and failfast_test.go). CI provisions it in a
+# workflow step before running the Go tests; build.sh does the same so the
+# documented local test commands are self-contained. Order mirrors CI: system
+# pre-seed first, then the network. A failure here is deliberately NOT fatal —
+# the loader stays the final gate, and its panic message names the file.
+CL100K_TABLE_URL="https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken"
+CL100K_TABLE_RELPATH="deps/cl100k_base.tiktoken"
+SYSTEM_DEPS_TOKENIZER="/opt/ragflow_deps"
+
+# Provision the cl100k_base BPE table into deps/ (no-op if present).
+# Returns 0 when the table is in place, 1 when it could not be provisioned.
+_ensure_cl100k_table() {
+    local dest="${PROJECT_ROOT}/${CL100K_TABLE_RELPATH}"
+    local sys_copy="${SYSTEM_DEPS_TOKENIZER}/cl100k_base.tiktoken"
+
+    echo "check if the cl100k_base BPE table exists at ${dest}"
+
+    if [ -s "$dest" ]; then
+        echo "  cl100k_base.tiktoken → ${dest} (already present)"
+        return 0
+    fi
+
+    if [ -s "$sys_copy" ]; then
+        mkdir -p "$(dirname "$dest")"
+        cp "$sys_copy" "$dest"
+        echo "  cl100k_base.tiktoken → ${dest} (system)"
+        return 0
+    fi
+
+    # Download to a temp file and move it into place only after a successful
+    # transfer: an interrupted download would otherwise leave a truncated table
+    # behind, which the loader rejects on digest.
+    local tmp="${dest}.download"
+    mkdir -p "$(dirname "$dest")"
+    if command -v curl >/dev/null 2>&1; then
+        if curl -fsSL -o "$tmp" "$CL100K_TABLE_URL"; then
+            mv "$tmp" "$dest"
+            echo "  cl100k_base.tiktoken → ${dest} (downloaded)"
+            return 0
+        fi
+    elif command -v wget >/dev/null 2>&1; then
+        if wget -q -O "$tmp" "$CL100K_TABLE_URL"; then
+            mv "$tmp" "$dest"
+            echo "  cl100k_base.tiktoken → ${dest} (downloaded)"
+            return 0
+        fi
+    fi
+    rm -f "$tmp"
+
+    echo -e "  ${YELLOW}cl100k_base BPE table NOT provisioned${NC} (offline, or the network is blocked)"
+    echo "  internal/tokenizer panics on a missing table by design, so every test that"
+    echo "  counts tokens will fail loudly. Recover with any of:"
+    echo "    - re-run this command (a transient network error usually clears);"
+    echo "    - curl -fsSL -o ${CL100K_TABLE_RELPATH} ${CL100K_TABLE_URL}"
+    echo "    - or point TIKTOKEN_CACHE_DIR at a directory holding the table."
     return 1
 }
 
@@ -118,7 +298,7 @@ check_cpp_deps() {
     print_section "Checking c++ dependencies"
 
     command -v cmake >/dev/null 2>&1 || { echo -e "${RED}Error: cmake is required but not installed.${NC}"; exit 1; }
-    command -v g++ >/dev/null 2>&1 || { echo -e "${RED}Error: g++ is required but not installed.${NC}"; exit 1; }
+    command -v clang++ >/dev/null 2>&1 || { echo -e "${RED}Error: clang++ is required but not installed.${NC}"; exit 1; }
 
     if check_pcre2; then
         echo "✓ pcre2 library found"
@@ -141,6 +321,175 @@ check_go_deps() {
     command -v go >/dev/null 2>&1 || { echo -e "${RED}Error: go is required but not installed.${NC}"; exit 1; }
 
     echo "✓ Required tools are available"
+    check_ort_version_consistency
+}
+
+# Fail fast when the ONNX Runtime native version is declared inconsistently.
+# The in-process (Go) DeepDoc backend statically links libonnxruntime.a built
+# from ONE exact ORT release; a mismatch links a wrong/missing .a and only fails
+# at runtime (dlopen(NULL) can't find OrtGetApiBase). The version is pinned in
+# three Go-side locations that must all agree.
+check_ort_version_consistency() {
+    print_section "Checking ONNX Runtime version consistency"
+
+    local env_go dockerfile
+    env_go="$(grep -m1 -E 'DeepDocORTVersion[[:space:]]*=[[:space:]]*"' "${PROJECT_ROOT}/internal/common/environments.go" | sed -E 's/.*"([^"]+)".*/\1/')"
+    dockerfile="$(grep -m1 -E 'ARG[[:space:]]+ORT_VERSION=' "${PROJECT_ROOT}/Dockerfile" | sed -E 's/.*ORT_VERSION=([0-9][^"[:space:]]*).*/\1/')"
+
+    if [ -z "$env_go" ] || [ -z "$dockerfile" ]; then
+        echo -e "${RED}Error: could not parse the ONNX Runtime version from one of the pinned locations${NC}" >&2
+        exit 1
+    fi
+
+    if [ "$env_go" != "$dockerfile" ]; then
+        echo -e "${RED}Error: ONNX Runtime version is inconsistent — fix before building:${NC}" >&2
+        printf '  %-10s  %s\n' "$env_go" "internal/common/environments.go:DeepDocORTVersion"
+        printf '  %-10s  %s\n' "$dockerfile" "dockerfile:ARG ORT_VERSION"
+        exit 1
+    fi
+
+    echo -e "${GREEN}✓ ONNX Runtime native version consistent: ${env_go}${NC}"
+}
+
+# Check the ONNX Runtime static archive the Go DeepDoc backend links.
+#
+# This mirrors check_office_oxide_deps: it verifies the on-disk archive
+# actually matches the released artifact, so a stale/incompatible .a — one
+# re-issued under the SAME release tag and asset name, or an older download —
+# fails fast HERE with an actionable message, instead of producing a binary
+# that links fine but crashes at runtime when the shared-initializer feature
+# (SessionGetInitializer*, added by infiniflow/ragflow-build) runs.
+#
+# The onnxruntime_go binding reaches ORT purely through the OrtApi
+# function-pointer table (onnxruntime_go/shared_initializer.go ->
+# onnxruntime_wrapper.c -> ort_api->SessionGetInitializer*), so a stale .a
+# that lacks those custom slots links successfully and only fails at runtime.
+# The check below catches that by comparing the local release ZIP against the
+# published {asset}.sha256 sidecar (same source of truth the download scripts
+# use). Devs who ran a download script have the zip under deps/; CI
+# seeds from /opt and has no zip, where the bake is authoritative.
+check_onnxruntime_deps() {
+    # Ensure TARGET_OS/TARGET_ARCH are resolved. ort_static_lib_prefix below
+    # depends on them; without this guard an early call (before any other path
+    # triggers detect_target_platform) would resolve the archive glob against an
+    # empty prefix and could pick up an ORT built for the wrong platform from a
+    # shared cache. Idempotent: derive once, then reuse the result.
+    if [ -z "$_TARGET_PLATFORM_DETECTED" ]; then
+        detect_target_platform
+        _TARGET_PLATFORM_DETECTED=1
+    fi
+
+    local ort_version
+    ort_version="$(grep -m1 -E 'DeepDocORTVersion[[:space:]]*=[[:space:]]*"' \
+        "${PROJECT_ROOT}/internal/common/environments.go" \
+        | sed -E 's/.*"([^"]+)".*/\1/')"
+    if [ -z "$ort_version" ]; then
+        echo -e "${RED}Error: cannot parse DeepDocORTVersion from internal/common/environments.go${NC}" >&2
+        return 1
+    fi
+
+    # Locate the ORT static archives under the version dir. Populate the
+    # globals ORT_A_FILES (space-separated .a paths) and ORT_A_SHA256 (sha256
+    # of the primary libonnxruntime.a) for the caller's version-stamped
+    # cache path.
+    ORT_A_FILES=""
+    local primary=""
+    local f
+    # Platform-specific top-level dir prefix (see ort_static_lib_prefix)
+    # plus the required version — a shared cache can hold ORT built for
+    # another OS/arch, and the Python side legitimately keeps another ORT
+    # version in the same prefix. Matching both is why coexisting version
+    # dirs need no separate fail-fast guard here.
+    local ort_dir_prefix
+    ort_dir_prefix="$(ort_static_lib_prefix)"
+    while IFS= read -r f; do
+        case "$(basename "$f")" in
+            *cuda*|*tensorrt*|*coreml*|*dml*|*migraphx*) continue ;;
+        esac
+        case "$f" in
+            # Only collect .a from the dir matching both the target
+            # platform and the required version: ${ort_dir_prefix} pins
+            # OS/arch (a shared cache can also hold ORT built for another
+            # platform), ${ort_version} pins DeepDocORTVersion (the Python
+            # side legitimately keeps another ORT version in the same
+            # prefix). Matching both is why coexisting version dirs no
+            # longer need a fail-fast guard here.
+            */${ort_dir_prefix}${ort_version}*/lib/*.a)
+                ORT_A_FILES="$ORT_A_FILES $f"
+                [ -z "$primary" ] && primary="$f"
+                case "$(basename "$f")" in
+                    libonnxruntime.a) primary="$f" ;;
+                esac
+                ;;
+        esac
+    done < <(find "$ONNXRUNTIME_STATIC_PREFIX" -type f -name '*.a' 2>/dev/null)
+
+    if [ -z "$ORT_A_FILES" ]; then
+        local avail
+        avail="$(find "$ONNXRUNTIME_STATIC_PREFIX" -maxdepth 1 -type d \
+            -name "${ort_dir_prefix}*" -exec basename {} \; 2>/dev/null | tr '\n' ' ')"
+        echo -e "${RED}Error: no ONNX Runtime ${ort_version} static lib under $ONNXRUNTIME_STATIC_PREFIX${NC}" >&2
+        echo "  available: ${avail:-<none>}" >&2
+        echo "  DeepDocORTVersion=${ort_version}; fetch it with:" >&2
+        echo "    uv run tools/scripts/download_dev_deps.py" >&2
+        echo "  or pre-seed /opt/ragflow-native-libs/onnxruntime (CI image)." >&2
+        return 1
+    fi
+
+    # Pinned sha256 of the published onnxruntime archive (currently the
+    # onnxruntime-v1.29.0-patch2 re-issue, which re-adds Clip@13 to the minimal
+    # operator set — see tools/scripts/download_dev_deps.py ORT_RELEASE_TAG).
+    #
+    # Upstream does not re-issue this archive, so we pin the digest here and
+    # verify the LOCAL copy against it — no network access at build time. This
+    # replaces the previous check that fetched the .sha256 sidecar over the
+    # network on every build, which hung the build when the machine was offline
+    # or GitHub was unreachable (curl had no connect timeout).
+    #
+    # A mismatch means the local copy is corrupt or stale; we only WARN (not
+    # fail) so a one-off re-issue cannot break the build. The downloader
+    # tools/scripts/download_dev_deps.py still verifies against
+    # the published sidecar at download time, so a re-issued archive is picked
+    # up on the next download.
+    #
+    # The digest is per release target (see ort_release_target): comparing a
+    # macOS zip against the Linux digest would warn on every build, so an
+    # unknown target verifies nothing instead.
+    local asset="onnxruntime-v${ort_version}-$(ort_release_target).zip"
+    local zip_path="${PROJECT_ROOT}/deps/${asset}"
+    local expected=""
+    case "$asset" in
+        onnxruntime-v*-linux-x86_64.zip)
+            expected="1d41cc9c2a174200e90fd622e8b0f95e6531426bc9c23cfb5a4b92001c274da1" ;;
+        onnxruntime-v*-linux-aarch64.zip)
+            expected="712b65d37d7cf4bf1d41aff0763a084020c0e36a09073170bbaf61c018246a83" ;;
+        onnxruntime-v*-osx-arm64.zip)
+            expected="f0bebbb13901196757820164fe4ae936149e42021ff40c6450822bd6cd6e958a" ;;
+        onnxruntime-v*-osx-universal.zip)
+            expected="8c1bfab88e17de325376e7e5c2cbe163e5df48af362083912fdbac042f9c80da" ;;
+    esac
+    if [ -z "$expected" ]; then
+        echo "  (no pinned digest for ${asset}; skipping sha256 check)"
+    elif [ -f "$zip_path" ]; then
+        local actual
+        actual="$(sha256sum "$zip_path" | awk '{print $1}')"
+        if [ "$actual" != "$expected" ]; then
+            echo -e "${YELLOW}Warning: ONNX Runtime archive ${asset} sha256 mismatch${NC}" >&2
+            echo "  expected sha256: $expected" >&2
+            echo "  local    sha256: $actual" >&2
+            echo "  The local copy may be corrupt or stale. Refresh it with:" >&2
+            echo "    rm -f ${zip_path}" >&2
+            echo "    uv run tools/scripts/download_dev_deps.py" >&2
+        else
+            echo "  ✓ ${asset} sha256 matches pinned digest"
+        fi
+    else
+        echo "  (no local ${asset}; skipping sha256 check — CI seed assumed authoritative)"
+    fi
+
+    # Content hash of the primary archive for the version-stamped cache path.
+    ORT_A_SHA256="$(sha256sum "$primary" | awk '{print $1}')"
+    echo "✓ onnxruntime v${ort_version} static lib verified under $ONNXRUNTIME_STATIC_PREFIX"
 }
 
 # Check office_oxide native library
@@ -152,16 +501,47 @@ check_office_oxide_deps() {
     local lib_path="${OFFICE_OXIDE_PREFIX}/lib/${lib_file}"
     local header_path="${OFFICE_OXIDE_PREFIX}/include/office_oxide_c/office_oxide.h"
 
-    if [ -f "$lib_path" ] && [ -f "$header_path" ]; then
-        echo "✓ office_oxide native library found at ${OFFICE_OXIDE_PREFIX}"
-        return 0
+    if [ ! -f "$lib_path" ] || [ ! -f "$header_path" ]; then
+        echo -e "${RED}Error: office_oxide native library not found${NC}"
+        echo "  Expected: ${lib_path}"
+        echo "  Run: uv run tools/scripts/download_dev_deps.py"
+        echo "  Or manually download: https://github.com/yfedoseev/office_oxide/releases/download/v${OFFICE_OXIDE_VERSION}/$(office_oxide_asset)"
+        exit 1
     fi
 
-    echo -e "${RED}Error: office_oxide native library not found${NC}"
-    echo "  Expected: ${lib_path}"
-    echo "  Run: uv run python3 ragflow_deps/download_deps.py"
-    echo "  Or manually download: https://github.com/yfedoseev/office_oxide/releases/download/v${OFFICE_OXIDE_VERSION}/native-linux-x86_64.tar.gz"
-    exit 1
+    # Verify the on-disk lib matches the pinned version. A stale older lib
+    # (e.g. v0.1.7) silently reintroduces the PPT97 content-loss bug
+    # (github.com/yfedoseev/office_oxide#85, fixed in v0.1.8): PlainText()
+    # on a legacy .ppt returns stale metadata instead of slide text.
+    if ! strings "$lib_path" 2>/dev/null | grep -Fxq "$OFFICE_OXIDE_VERSION"; then
+        local found_version
+        found_version=$(strings "$lib_path" 2>/dev/null | grep -E "^0\.[0-9]+\.[0-9]+$" | head -1)
+        echo -e "${YELLOW}office_oxide native lib version mismatch (required v${OFFICE_OXIDE_VERSION}; found: ${found_version:-unknown}); refreshing from download${NC}"
+        rm -rf "${OFFICE_OXIDE_PREFIX}" "${PROJECT_ROOT}/deps/$(office_oxide_asset)"
+        if ! (cd "${PROJECT_ROOT}" && uv run tools/scripts/download_dev_deps.py); then
+            echo -e "${RED}Error: office_oxide native lib version mismatch${NC}"
+            echo "  Required: v${OFFICE_OXIDE_VERSION}; found: ${found_version:-unknown}"
+            echo "  A stale lib silently loses PPT97 (.ppt) slide content. Refresh:"
+            echo "    rm -rf ~/ragflow-native-libs/office_oxide deps/$(office_oxide_asset)"
+            echo "    uv run tools/scripts/download_dev_deps.py"
+            exit 1
+        fi
+        lib_path="${OFFICE_OXIDE_PREFIX}/lib/${lib_file}"
+        header_path="${OFFICE_OXIDE_PREFIX}/include/office_oxide_c/office_oxide.h"
+        if [ ! -f "$lib_path" ] || [ ! -f "$header_path" ]; then
+            echo -e "${RED}Error: office_oxide native library not found after refresh${NC}"
+            exit 1
+        fi
+        if ! strings "$lib_path" 2>/dev/null | grep -Fxq "$OFFICE_OXIDE_VERSION"; then
+            found_version=$(strings "$lib_path" 2>/dev/null | grep -E "^0\.[0-9]+\.[0-9]+$" | head -1)
+            echo -e "${RED}Error: office_oxide native lib version mismatch after refresh${NC}"
+            echo "  Required: v${OFFICE_OXIDE_VERSION}; found: ${found_version:-unknown}"
+            exit 1
+        fi
+    fi
+
+    echo "✓ office_oxide v${OFFICE_OXIDE_VERSION} native library found at ${OFFICE_OXIDE_PREFIX}"
+    return 0
 }
 
 # Check pdfium static library.
@@ -176,45 +556,111 @@ check_pdfium_deps() {
 
     echo "  pdfium (static) not found"
     echo "  Expected: ${lib_path}"
-    echo "  Run: uv run python3 ragflow_deps/download_deps.py"
-    echo "  Or: curl -fsSL https://github.com/kognitos/pdfium-static/releases/download/chromium%2F${PDFIUM_STATIC_VERSION}/pdfium-linux-x64-static.tgz | tar xz -C ${PDFIUM_STATIC_PREFIX}"
+    echo "  Run: uv run tools/scripts/download_dev_deps.py"
+    echo "  Or: curl -fsSL https://github.com/kognitos/pdfium-static/releases/download/chromium%2F${PDFIUM_STATIC_VERSION}/$(pdfium_asset) | tar xz -C ${PDFIUM_STATIC_PREFIX}"
     return 1
 }
 
 # Check pdf_oxide static library.
+# pdf_oxide_validate_version <pool_text> <required_version>
+#
+# Validates the pdf_oxide version embedded in a lib's string constant pool
+# against the pinned <required_version>. The marker "pdf_oxide <version>" is
+# merged into Rust's constant pool and has no fixed length, so a suffixed build
+# (e.g. 0.3.73.1) and a clean 0.3.73 whose next pooled constant begins with a
+# digit are byte-identical and cannot be told apart.
+#
+# Capture exactly three dotted segments and reject any trailing [0-9.] as
+# ambiguous, rather than silently truncating it into a (wrong) match.
+#
+# Returns:
+#   0  exact match (prints the found version)
+#   1  version missing or mismatched (prints the found version, or empty)
+#   2  ambiguous: the marker is followed by extra digits/dots in the pool
+pdf_oxide_validate_version() {
+    local pool_text="$1" required="$2"
+    local found esc
+    found=$(printf '%s\n' "$pool_text" \
+        | grep -oE "pdf_oxide [0-9]+\.[0-9]+\.[0-9]+" | head -1 | cut -d' ' -f2)
+    if [ -z "$found" ]; then
+        return 1
+    fi
+    # A digit or dot immediately after the captured "pdf_oxide X.Y.Z" marker
+    # means a suffixed build (0.3.73.1) or a constant concatenated on to the
+    # version. Treat it as ambiguous rather than as a wrong version.
+    # Anchor to the exact captured version (dots escaped) so the third segment
+    # cannot backtrack and swallow the trailing digit, which would otherwise
+    # flag a clean 0.3.73<letter> marker as ambiguous.
+    esc="${found//./\\.}"
+    if printf '%s\n' "$pool_text" | grep -qE "pdf_oxide ${esc}[0-9.]"; then
+        return 2
+    fi
+    if [ "$found" != "$required" ]; then
+        printf '%s\n' "$found"
+        return 1
+    fi
+    printf '%s\n' "$found"
+    return 0
+}
+
 check_pdf_oxide_deps() {
     _seed_from_system "pdf_oxide" || true
-    # Map platform to tarball-internal subdirectory.
-    local platform_subdir
-    case "$(uname -s)" in
-        Linux)
-            case "$(uname -m)" in
-                x86_64)  platform_subdir="linux_amd64" ;;
-                aarch64|arm64) platform_subdir="linux_arm64" ;;
-                *) echo "  pdf_oxide (static) → unsupported arch"; return 1 ;;
-            esac
-            ;;
-        Darwin)
-            case "$(uname -m)" in
-                x86_64)  platform_subdir="darwin_amd64" ;;
-                arm64)   platform_subdir="darwin_arm64" ;;
-                *) echo "  pdf_oxide (static) → unsupported arch"; return 1 ;;
-            esac
-            ;;
-        *) echo "  pdf_oxide (static) → unsupported OS"; return 1 ;;
+    # Map platform to tarball-internal subdirectory (lib/<os>_<arch>/). Reuses
+    # TARGET_OS/TARGET_ARCH set by detect_target_platform instead of re-deriving
+    # from uname, so it stays consistent with the other check_*_deps helpers.
+    local platform_subdir="${TARGET_OS}_${TARGET_ARCH}"
+    case "$platform_subdir" in
+        linux_amd64|linux_arm64|darwin_amd64|darwin_arm64) ;;
+        *) echo "  pdf_oxide (static) → unsupported platform: $platform_subdir"; return 1 ;;
     esac
 
     local lib_path="${PDF_OXIDE_PREFIX}/lib/${platform_subdir}/libpdf_oxide.a"
 
     if [ -f "$lib_path" ]; then
-        echo "  pdf_oxide (static) → ${PDF_OXIDE_PREFIX}"
-        return 0
+        # Verify the on-disk lib matches the pinned version. _seed_from_system
+        # accepts an existing user-cache directory without inspecting it, so a
+        # lib left over from an earlier pin is reused silently and the upgrade
+        # becomes a no-op.
+        #
+        # The version marker "pdf_oxide <version>" is merged into Rust's string
+        # constant pool (unlike office_oxide's standalone "0.1.9" line), so we
+        # capture exactly three dotted segments and reject any trailing [0-9.]
+        # as ambiguous — a suffixed build (0.3.73.1) or a constant that is
+        # byte-identical to one must not be silently accepted. The "pdf_oxide "
+        # prefix keeps bare version numbers of vendored dependencies out of the
+        # match.
+        local pool_text found_version rc
+        pool_text=$(strings "$lib_path" 2>/dev/null)
+        found_version=$(pdf_oxide_validate_version "$pool_text" "$PDF_OXIDE_VERSION"); rc=$?
+        case "$rc" in
+            0)
+                echo "  pdf_oxide (static) → ${PDF_OXIDE_PREFIX}"
+                return 0
+                ;;
+            2)
+                echo -e "${RED}Error: pdf_oxide native lib version ambiguous${NC}"
+                echo "  The version marker is followed by extra digits/dots in the"
+                echo "  string pool; this is usually a suffixed build (e.g. ${PDF_OXIDE_VERSION}.1)"
+                echo "  or a concatenated constant byte-identical to one. Refresh the lib"
+                echo "  to a clean pin."
+                echo "  Required: v${PDF_OXIDE_VERSION}"
+                return 1
+                ;;
+            *)
+                echo -e "${RED}Error: pdf_oxide native lib version mismatch${NC}"
+                echo "  Required: v${PDF_OXIDE_VERSION}; found: ${found_version:-unknown}"
+                echo "  A stale lib silently reverts PDF parsing fixes. Refresh:"
+                echo "    rm -rf ${PDF_OXIDE_PREFIX} deps/$(pdf_oxide_asset)"
+                echo "    uv run tools/scripts/download_dev_deps.py"
+                return 1
+                ;;
+        esac
     fi
 
     echo "  pdf_oxide (static) not found"
     echo "  Expected: ${lib_path}"
-    echo "  Run: uv run python3 ragflow_deps/download_deps.py"
-    echo "  Or: curl -fsSL https://github.com/yfedoseev/pdf_oxide/releases/download/v${PDF_OXIDE_VERSION}/pdf_oxide-go-ffi-linux-amd64.tar.gz | tar xz -C ${PDF_OXIDE_PREFIX}"
+    echo "  Run: uv run tools/scripts/download_dev_deps.py"
+    echo "  Or: curl -fsSL https://github.com/yfedoseev/pdf_oxide/releases/download/v${PDF_OXIDE_VERSION}/$(pdf_oxide_asset) | tar xz -C ${PDF_OXIDE_PREFIX}"
     return 1
 }
 
@@ -236,6 +682,42 @@ build_cpp() {
     if [ ! -f "$BUILD_DIR/librag_tokenizer_c_api.a" ]; then
         echo -e "${RED}Error: Failed to build C++ static library${NC}"
         exit 1
+    fi
+
+    # Rename the tokenizer's bundled re2 symbols into a private namespace so they
+    # never collide with onnxruntime's copy of re2 at final link time.
+    #
+    # Why this is needed: onnxruntime.a and librag_tokenizer_c_api.a both embed a
+    # copy of re2, but they are built against different toolchains/libstdc++ and
+    # are ABI-incompatible. Symbol-localization approaches (--exclude-libs, linker
+    # version scripts) cannot fix it: both re2 copies must live in the same global
+    # symbol table, and the linker resolves the tokenizer's re2 references to
+    # whichever copy was archived first (here, onnxruntime's), regardless of which
+    # copy is localized. SIGSEGV in re2::DFA::InlinedSearchLoop is the symptom.
+    #
+    # Renaming the tokenizer's re2 symbols into a private prefix gives each copy
+    # its own namespace, so the tokenizer calls its own ABI-compatible re2 and
+    # onnxruntime keeps calling its own. Verified to eliminate the crash.
+    local tok_a="$BUILD_DIR/librag_tokenizer_c_api.a"
+    local rename_map="$BUILD_DIR/re2_rename.map"
+    # GNU objcopy is standard on Linux; on macOS it is provided by LLVM as
+    # llvm-objcopy (brew install llvm). Prefer whichever is available.
+    local objcopy_bin=""
+    if command -v objcopy >/dev/null 2>&1; then
+        objcopy_bin=objcopy
+    elif command -v llvm-objcopy >/dev/null 2>&1; then
+        objcopy_bin=llvm-objcopy
+    fi
+    if [ -n "$objcopy_bin" ]; then
+        nm "$tok_a" \
+            | awk '$2 ~ /^[TDBRWtdbrwiIVv]$/ && $3 ~ /^_ZN3re2|_ZNK3re2|_ZTVN3re2|_ZTIN3re2|_ZTSN3re2/ { print $3" ragtokre2_"$3 }' \
+            | sort -u > "$rename_map"
+        if [ -s "$rename_map" ]; then
+            "$objcopy_bin" --redefine-syms="$rename_map" "$tok_a"
+            echo -e "${GREEN}✓ Renamed $(wc -l < "$rename_map") tokenizer re2 symbols into private namespace (ragtokre2_)${NC}"
+        fi
+    else
+        echo -e "${YELLOW}Warning: objcopy/llvm-objcopy not found, skipping re2 symbol rename (re2 collision with onnxruntime may cause SIGSEGV)${NC}"
     fi
 
     echo -e "${GREEN}✓ C++ static library built successfully${NC}"
@@ -298,33 +780,82 @@ build_go() {
 
     setup_cgo_env
 
+    # The in-process (Go) DeepDoc backend is statically linked against ONNX
+    # Runtime (--undefined=OrtGetApiBase + -Wl,--dynamic-list, see
+    # setup_cgo_env). The forked onnxruntime_go binding resolves OrtGetApiBase
+    # only at RUNTIME via dlopen(NULL), so a missing ORT archive still lets
+    # `go build` SUCCEED and yields a server binary that FAILS AT STARTUP with a
+    # fatal "no in-process DeepDoc backend serving". That is exactly the
+    # breakage colleagues hit when ORT was not present at build time and
+    # setup_cgo_env silently skipped it. Fail the build HERE instead of
+    # deferring the breakage to runtime: a server binary without ORT is unusable,
+    # not a degraded one.
+    if ! printf '%s' "$CGO_LDFLAGS" | grep -q 'libonnxruntime'; then
+        echo -e "${RED}Error: ONNX Runtime static libraries are not linked.${NC}" >&2
+        echo "  The in-process DeepDoc backend requires libonnxruntime.a to be" >&2
+        echo "  statically linked into ragflow_server (--undefined=OrtGetApiBase +" >&2
+        echo "  -Wl,--dynamic-list). Without it the binary compiles but dies" >&2
+        echo "  at startup with a fatal 'no in-process DeepDoc backend serving'." >&2
+        echo "  Fetch the static libs with:" >&2
+        echo "    uv run tools/scripts/download_dev_deps.py" >&2
+        echo "  or pre-seed them at /opt/ragflow-native-libs/onnxruntime (CI image)." >&2
+        echo "  This production binary must statically include ORT — there is no" >&2
+        echo "  ORT-free build path. ORT ends up unlinked only via one of:" >&2
+        echo "    - the ORT static_lib dir was never seeded: run" >&2
+        echo "      'uv run tools/scripts/download_dev_deps.py', or pre-seed" >&2
+        echo "      /opt/ragflow-native-libs/onnxruntime as the CI image does;" >&2
+        echo "    - setup_cgo_env did not add libonnxruntime to CGO_LDFLAGS." >&2
+        return 1
+    fi
+
     local strip_flags=()
     [ -n "$STRIP_SYMBOLS" ] && strip_flags=(-ldflags="-s -w")
 
-    echo "Building RAGFlow binary: $RAGFLOW_SERVER_BINARY, and $RAGFLOW_CLI_BINARY"
+    echo "Building RAGFlow binary: $RAGFLOW_CLI_BINARY, $RAGFLOW_SERVER_BINARY"
+    set -x
+    GOPROXY=${GOPROXY:-https://goproxy.cn,https://proxy.golang.org,direct} CGO_ENABLED=1 \
+        go build -tags "$GO_BUILD_TAGS" "${strip_flags[@]}" -o "$RAGFLOW_CLI_BINARY" cmd/ragflow-cli.go
+
     GOPROXY=${GOPROXY:-https://goproxy.cn,https://proxy.golang.org,direct} CGO_ENABLED=1 \
         CGO_CFLAGS="$CGO_CFLAGS" CGO_LDFLAGS="$CGO_LDFLAGS" \
-        go build "${strip_flags[@]}" -o "$RAGFLOW_SERVER_BINARY" cmd/ragflow_server.go
-    GOPROXY=${GOPROXY:-https://goproxy.cn,https://proxy.golang.org,direct} CGO_ENABLED=1 \
-        CGO_CFLAGS="$CGO_CFLAGS" CGO_LDFLAGS="$CGO_LDFLAGS" \
-        go build "${strip_flags[@]}" -o "$RAGFLOW_CLI_BINARY" cmd/ragflow-cli.go
+        go build -tags "$GO_BUILD_TAGS" "${strip_flags[@]}" -o "$RAGFLOW_SERVER_BINARY" \
+        ./cmd
+    set +x
+
 
     if [ ! -f "$RAGFLOW_SERVER_BINARY" ]; then
         echo -e "${RED}Error: Failed to build RAGFlow main binary${NC}"
         exit 1
     fi
 
-    echo -e "${GREEN}✓ Go ragflow_server built successfully: $RAGFLOW_SERVER_BINARY${NC}"
     echo -e "${GREEN}✓ Go ragflow-cli built successfully: $RAGFLOW_CLI_BINARY${NC}"
+    echo -e "${GREEN}✓ Go ragflow_server built successfully: $RAGFLOW_SERVER_BINARY${NC}"
 }
 
 # Configure CGO flags for native libraries (office_oxide, pdfium, pdf_oxide).
 # All three are statically linked — no LD_LIBRARY_PATH or -Wl,-rpath needed.
 setup_cgo_env() {
+    detect_target_platform
+
     # ── office_oxide ──────────────────────────────────────────────────
     check_office_oxide_deps
+
+    # Go's build cache keys CGO_LDFLAGS as a string — it does NOT hash the
+    # file content of referenced .a archives. So swapping the .a in-place
+    # (same path) does NOT invalidate the cache, and `go build` silently
+    # reuses a stale binary linked against the old .a.
+    #
+    # Create a version-stamped symlink directory so the flag string
+    # includes the actual linked version. When the .a is upgraded, the
+    # path changes → Go cache key changes → automatic relink.
+    local office_oxide_lib_dir="${OFFICE_OXIDE_PREFIX}/lib"
+    local versioned_lib_dir="${office_oxide_lib_dir}/v${OFFICE_OXIDE_VERSION}"
+    mkdir -p "$versioned_lib_dir"
+    ln -sf "${office_oxide_lib_dir}/liboffice_oxide.a" \
+        "${versioned_lib_dir}/liboffice_oxide.a"
+
     export CGO_CFLAGS="-I${OFFICE_OXIDE_PREFIX}/include/office_oxide_c${CGO_CFLAGS:+ $CGO_CFLAGS}"
-    export CGO_LDFLAGS="${OFFICE_OXIDE_PREFIX}/lib/liboffice_oxide.a"
+    export CGO_LDFLAGS="${versioned_lib_dir}/liboffice_oxide.a"
 
     # ── pdfium ────────────────────────────────────────────────────────
     check_pdfium_deps || return 1
@@ -333,7 +864,8 @@ setup_cgo_env() {
     # cannot merge. Use lld (LLVM linker) which handles them correctly.
     # --allow-multiple-definition: pdf_oxide and office_oxide are both Rust
     # staticlibs that embed the Rust runtime; linking them together produces
-    # duplicate rust_eh_personality symbols.
+    # duplicate rust_eh_personality / compiler-rt builtins. Those duplicates are
+    # ABI-IDENTICAL, so merging them is benign.
     if [ "$(uname -s)" = "Linux" ]; then
         if ! command -v ld.lld >/dev/null 2>&1; then
             echo -e "${RED}Error: ld.lld not found. Install with: sudo apt install lld-20 && sudo ln -s /usr/bin/ld.lld-20 /usr/bin/ld.lld${NC}"
@@ -344,29 +876,125 @@ setup_cgo_env() {
             ${PDFIUM_STATIC_PREFIX}/lib/libc++.a \
             ${PDFIUM_STATIC_PREFIX}/lib/libc++abi.a \
             -fuse-ld=lld -Wl,--allow-multiple-definition"
+        # The re2 regex-library collision between onnxruntime.a and
+        # librag_tokenizer_c_api.a is fixed at the .a level in build_cpp():
+        # the tokenizer's bundled re2 symbols are renamed into a private
+        # namespace (ragtokre2_) so the two re2 copies never share a symbol.
+        # See build_cpp() for details.
     fi
 
     # ── pdf_oxide ─────────────────────────────────────────────────────
     check_pdf_oxide_deps || return 1
-    # The go-ffi tarball places the .a under lib/<platform_subdir>/.
-    local pdf_oxide_subdir
-    case "$(uname -s)" in
-        Linux)
-            case "$(uname -m)" in
-                x86_64)  pdf_oxide_subdir="linux_amd64" ;;
-                aarch64|arm64) pdf_oxide_subdir="linux_arm64" ;;
-                *) echo "pdf_oxide: unsupported arch"; return 1 ;;
-            esac
-            ;;
-        Darwin)
-            case "$(uname -m)" in
-                x86_64)  pdf_oxide_subdir="darwin_amd64" ;;
-                arm64)   pdf_oxide_subdir="darwin_arm64" ;;
-                *) echo "pdf_oxide: unsupported arch"; return 1 ;;
-            esac
-            ;;
+    # The go-ffi tarball places the .a under lib/<platform_subdir>/. Reuses
+    # TARGET_OS/TARGET_ARCH set by detect_target_platform (instead of
+    # re-deriving from uname) so RAGFLOW_TARGET_OS/ARCH overrides apply here
+    # exactly as they do in check_pdf_oxide_deps.
+    local pdf_oxide_subdir="${TARGET_OS}_${TARGET_ARCH}"
+    case "$pdf_oxide_subdir" in
+        linux_amd64|linux_arm64|darwin_amd64|darwin_arm64) ;;
+        *) echo "pdf_oxide: unsupported platform: $pdf_oxide_subdir"; return 1 ;;
     esac
-    export CGO_LDFLAGS="$CGO_LDFLAGS ${PDF_OXIDE_PREFIX}/lib/${pdf_oxide_subdir}/libpdf_oxide.a"
+    # Version-stamp the archive path so an in-place .a upgrade invalidates
+    # Go's build cache. See the office_oxide block above for why the raw path
+    # is not enough: the cache key hashes CGO_LDFLAGS as a string, not the
+    # contents of the archives it names.
+    local pdf_oxide_lib_dir="${PDF_OXIDE_PREFIX}/lib/${pdf_oxide_subdir}"
+    local pdf_oxide_versioned_dir="${pdf_oxide_lib_dir}/v${PDF_OXIDE_VERSION}"
+    mkdir -p "$pdf_oxide_versioned_dir"
+    ln -sf "${pdf_oxide_lib_dir}/libpdf_oxide.a" \
+        "${pdf_oxide_versioned_dir}/libpdf_oxide.a"
+    export CGO_LDFLAGS="$CGO_LDFLAGS ${pdf_oxide_versioned_dir}/libpdf_oxide.a"
+
+    # ── onnxruntime (static, resolved via dlopen(NULL)) ────────────────
+    # Statically link libonnxruntime*.a into the binary. The org Go binding
+    # (onnxruntime_go, github.com/infiniflow/onnxruntime_go) resolves OrtGetApiBase
+    # with dlopen(NULL) + dlsym(handle, "OrtGetApiBase"), so the ONLY symbol that
+    # must be visible in the process-global table is OrtGetApiBase. No
+    # libonnxruntime.so/.dylib is required or supported at runtime; there is no
+    # dynamic fallback.
+    #
+    # The two linkers need different flags to get there (see the platform
+    # branch further down where CGO_LDFLAGS is assembled):
+    #   Linux (GNU ld): force-pull just the archive member defining OrtGetApiBase
+    #     and export exactly that symbol — no --whole-archive, so archive-level GC
+    #     drops every ORT kernel/EP object nothing references (that flag is why
+    #     every ORT size-trimming build flag had near-zero effect before). The
+    #     binding reaches ORT purely through the OrtApi function-pointer table
+    #     returned by OrtGetApiBase, and a minimal/reduced-ops build registers
+    #     only the operators the deepdoc models actually use, so the reachable
+    #     closure is small. --dynamic-list exports just OrtGetApiBase (the only
+    #     symbol dlopen needs) and leaves Go's runtime symbols untouched, unlike
+    #     a "local: *" version script which breaks PIE absolute relocations.
+    #   macOS (ld64): ld64 uses -u _OrtGetApiBase to pull the OrtGetApiBase
+    #     symbol from the static archive without -force_load (which would pull
+    #     all unused objects and missing transitive dependencies), and exports
+    #     it via -export_dynamic so runtime dlopen(NULL) resolves it.
+    #
+    # Seed the static ORT archives from the system pre-bake (/opt, laid down
+    # by the CI runner image) into the user cache before the link check
+    # below. Mirrors the existing _seed_from_system calls for the other
+    # native libs so CI never downloads ORT at build/test time.
+    _seed_from_system "onnxruntime" || true
+    check_onnxruntime_deps || return 1
+
+    # Version-stamp the archive paths so an in-place .a upgrade invalidates
+    # Go's build cache. Go's cache keys CGO_LDFLAGS as a string and does NOT
+    # hash the referenced .a contents, so swapping the .a in place (same path,
+    # e.g. a re-issue under the same tag/asset name) silently reuses a stale
+    # linked binary. Stamp with the primary archive's sha256 so the flag string
+    # changes when the content changes → automatic relink.
+    local ort_version
+    ort_version="$(grep -m1 -E 'DeepDocORTVersion[[:space:]]*=[[:space:]]*"' \
+        "${PROJECT_ROOT}/internal/common/environments.go" \
+        | sed -E 's/.*"([^"]+)".*/\1/')"
+    local ort_versioned_dir="${ONNXRUNTIME_STATIC_PREFIX}/v${ort_version}-${ORT_A_SHA256:0:16}"
+    mkdir -p "$ort_versioned_dir"
+    local ort_a_versioned=""
+    local f
+    for f in $ORT_A_FILES; do
+        ln -sf "$f" "$ort_versioned_dir/$(basename "$f")"
+        ort_a_versioned="$ort_a_versioned $ort_versioned_dir/$(basename "$f")"
+    done
+
+    if [ "$TARGET_OS" = "darwin" ]; then
+        # ld64 uses -u _OrtGetApiBase (with leading underscore) to force-pull
+        # OrtGetApiBase without -force_load, avoiding dragging in unneeded
+        # objects from libonnxruntime.a. Export dynamic symbols so the runtime
+        # dlopen(NULL) resolves OrtGetApiBase.
+        export CGO_LDFLAGS="$CGO_LDFLAGS -Wl,-export_dynamic -Wl,-u,_OrtGetApiBase $ort_a_versioned -lc++"
+    else
+        # Export exactly one symbol (OrtGetApiBase) for the binding's
+        # dlopen(NULL)+dlsym lookup via --dynamic-list (NOT --version-script
+        # with "local: *", which hides Go's runtime type symbols and breaks
+        # the PIE absolute relocations). No --whole-archive, so GNU ld's
+        # archive-level GC drops any ORT kernel/EP object nothing references.
+        #
+        # The dynamic list is written to a STABLE, project-scoped path (not
+        # mktemp) so CGO_LDFLAGS is reproducible across builds and survives
+        # across invocations; its content never changes, so overwriting is
+        # safe and nothing leaks in /tmp. .cache/ is gitignored.
+        local ort_dynamic_list="${PROJECT_ROOT}/.cache/ort_dynamic_list.txt"
+        mkdir -p "$(dirname "$ort_dynamic_list")"
+        printf '{\n  OrtGetApiBase;\n};\n' > "$ort_dynamic_list"
+        # --undefined=OrtGetApiBase force-pulls the archive member that
+        # defines OrtGetApiBase (the Go binding reaches ORT only via
+        # dlsym("OrtGetApiBase"), so nothing references it at link time and
+        # it would otherwise be GC'd). From there the minimal build's CPU-EP
+        # registration call chain pulls in the operators the models use.
+        # The explicit space between $ort_dynamic_list and the versioned .a
+        # list keeps the two as separate linker arguments regardless of the
+        # list's leading space.
+        export CGO_LDFLAGS="$CGO_LDFLAGS -Wl,--undefined=OrtGetApiBase -Wl,--dynamic-list=$ort_dynamic_list $ort_a_versioned -lstdc++"
+    fi
+    echo "  onnxruntime (static) → $ONNXRUNTIME_STATIC_PREFIX"
+    # The re2 regex-library collision between onnxruntime.a and
+    # librag_tokenizer_c_api.a is fixed at the .a level in build_cpp():
+    # the tokenizer's bundled re2 symbols are renamed into a private
+    # namespace (ragtokre2_) so the two re2 copies never share a symbol
+    # name. OrtGetApiBase is exported into the process dynamic symbol
+    # table on Linux via --dynamic-list (above) — or, on macOS, via
+    # -export_dynamic — which is what the binding's dlopen(NULL)+dlsym
+    # lookup needs at runtime.
 
     # ── platform-specific system libraries ────────────────────────────
     case "$(uname -s)" in
@@ -375,8 +1003,10 @@ setup_cgo_env() {
             ;;
         Darwin)
             export CGO_LDFLAGS="$CGO_LDFLAGS \
-                -framework CoreFoundation -framework Security \
-                -framework SystemConfiguration -liconv -lresolv"
+                -framework CoreGraphics -framework CoreFoundation \
+                -framework Security -framework SystemConfiguration \
+                -framework Foundation \
+                -liconv -lresolv -lc++"
             ;;
     esac
 
@@ -384,10 +1014,15 @@ setup_cgo_env() {
     echo "CGO_LDFLAGS:  $CGO_LDFLAGS"
 }
 
-# Run Go unit tests with the same CGO env as `build_go`. Pass any extra args
-# to `go test`, e.g. `./build.sh --test -run TestFoo ./internal/admin/...`.
+# Run Go unit tests with the same CGO env as `build_go`. Any extra args are
+# forwarded to `go test`, e.g. `./build.sh --test -run TestFoo ./internal/admin/...`.
 run_go_tests() {
     print_section "Running Go tests"
+
+    # The tokenizer panics instead of counting 0 when the cl100k table is
+    # missing, so provision it before the tests, as CI does. Non-fatal: without
+    # it only the token-counting tests fail, and they say why.
+    _ensure_cl100k_table || true
 
     cd "$PROJECT_ROOT"
     setup_cgo_env
@@ -397,7 +1032,108 @@ run_go_tests() {
     fi
     GOPROXY=${GOPROXY:-https://goproxy.cn,https://proxy.golang.org,direct} CGO_ENABLED=1 \
         CGO_CFLAGS="$CGO_CFLAGS" CGO_LDFLAGS="$CGO_LDFLAGS" \
-        go test -count=1 "$@"
+        go test -tags "cgo,static${EXTRA_TAGS_COMMA}" -count=1 "$@"
+
+    run_native_tests
+}
+
+# Run the unit tests of the native package (DeepDoc det/DLA/TSR/OCR-rec Go
+# ports), now a regular package under the MAIN module gated by the `cgo` build
+# tag (same isolation as office_oxide/pdfium). It used to be a nested Go module
+# (own go.mod) that the root `./...` never descended into; after the merge it is
+# covered by the normal module tests. The build is pure-Go geometry plus the
+# cgo onnxruntime binding, so it runs whenever CGO_ENABLED=1 (the same gate the
+# rest of the native C libs use). Model-backed integration tests are handled by
+# run_native_integration_tests.
+run_native_tests() {
+    print_section "Running native unit tests"
+    ( cd "$PROJECT_ROOT" && \
+      GOPROXY=${GOPROXY:-https://goproxy.cn,https://proxy.golang.org,direct} \
+      CGO_ENABLED=1 \
+      go test -tags "cgo,static${EXTRA_TAGS_COMMA}" -count=1 ./internal/deepdoc/native/... )
+}
+
+# Run the model-backed integration tests of the native package and the
+# native_analyzer package (the DocAnalyzer the PDF parser consumes). These
+# require MODEL_DIR at runtime; ONNX Runtime is statically linked and resolved
+# via dlopen(NULL), so no ORT_LIB is needed. The tests self-skip when MODEL_DIR
+# is unset or the binary lacks static ORT (see native_integration_test.go
+# skipIfNoModels / native_analyzer_test.go analyzerWithModels). Run under the
+# `cgo integration` tier.
+#
+# Why -race is split instead of applied to the whole suite:
+# - The DLA/TSR/OCR-rec/Det golden-comparison tests are single-threaded and
+#   deterministic. -race multiplies their (model-heavy) heap ~10x for ZERO
+#   race-detection value, and that is what used to OOM-kill the runner
+#   (SIGTERM) under `cgo integration`. So they run WITHOUT -race.
+# - Only the concurrency-correctness tests (TestInferenceConcurrency* in the
+#   native package, and native_analyzer's TestAnalyzerConcurrentBatchAndSingle)
+#   actually benefit from -race: they hammer the shared session pools from many
+#   goroutines, and the detector catches data races on the pools / per-session
+#   in-out tensors / cross-call batch state. Those run WITH -race.
+# ORT's C internals are not instrumented, but all our shared mutable state lives
+# in Go, which the detector covers. CGO_ENABLED=1 is required for both the build
+# and the race runtime.
+run_native_integration_tests() {
+    # Optional isolation: NATIVE_TEST_RUN forwards a -run filter and
+    # NATIVE_TEST_V adds -v so a single native test can be exercised in
+    # isolation (e.g. `NATIVE_TEST_RUN='TestNativeLoadsOrtModels$' NATIVE_TEST_V=1`).
+    local native_run_filter=()
+    if [ -n "${NATIVE_TEST_RUN:-}" ]; then
+        native_run_filter+=(-run "${NATIVE_TEST_RUN}")
+    fi
+    if [ -n "${NATIVE_TEST_V:-}" ]; then
+        native_run_filter+=(-v)
+    fi
+    print_section "Running native integration tests (golden/comparison, no race)"
+    ( cd "$PROJECT_ROOT" && \
+      GOPROXY=${GOPROXY:-https://goproxy.cn,https://proxy.golang.org,direct} \
+      CGO_ENABLED=1 \
+      go test -tags "cgo static integration fetch_testdata${EXTRA_TAGS_SPACE}" -count=1 "${native_run_filter[@]}" ./internal/deepdoc/native/... )
+
+    print_section "Running native integration concurrency tests (race detector on)"
+    ( cd "$PROJECT_ROOT" && \
+      GOPROXY=${GOPROXY:-https://goproxy.cn,https://proxy.golang.org,direct} \
+      CGO_ENABLED=1 \
+      go test -tags "cgo static integration fetch_testdata${EXTRA_TAGS_SPACE}" -race -count=1 \
+      -run 'TestInferenceConcurrency' ./internal/deepdoc/native/... )
+
+    print_section "Running native_analyzer race tests (race detector on)"
+    ( cd "$PROJECT_ROOT" && \
+      GOPROXY=${GOPROXY:-https://goproxy.cn,https://proxy.golang.org,direct} \
+      CGO_ENABLED=1 \
+      go test -tags "cgo static integration fetch_testdata${EXTRA_TAGS_SPACE}" -race -count=1 \
+      ./internal/deepdoc/parser/pdf/inference/native_analyzer/... )
+
+    # EE build extensions hook (build_ee.sh, sourced near the top of this
+    # script). Guarded so an empty/absent build_ee.sh is a safe no-op on the
+    # OSS path; the EE build defines run_ee_native_integration_tests to run its
+    # own native integration/parity tests at this point.
+    if declare -F run_ee_native_integration_tests >/dev/null 2>&1; then
+        run_ee_native_integration_tests
+    fi
+}
+
+# Run Go tests gated behind a build tag (or space-separated tag list), e.g.
+# `./build.sh --test-integration -run TestFoo ./internal/engine/...`.
+# See "Go Test Tiers" in AGENTS.md for the tier definitions.
+run_go_tests_tagged() {
+    local tags="$1"; shift
+    print_section "Running Go tests (tags: ${tags})"
+
+    # Same cl100k table requirement as the unit tier (integration/e2e runs count
+    # tokens too); non-fatal, see _ensure_cl100k_table.
+    _ensure_cl100k_table || true
+
+    cd "$PROJECT_ROOT"
+    setup_cgo_env
+
+    if [ "$#" -eq 0 ]; then
+        set -- ./...
+    fi
+    GOPROXY=${GOPROXY:-https://goproxy.cn,https://proxy.golang.org,direct} CGO_ENABLED=1 \
+        CGO_CFLAGS="$CGO_CFLAGS" CGO_LDFLAGS="$CGO_LDFLAGS" \
+        go test -tags "${tags} static${EXTRA_TAGS_SPACE}" -count=1 "$@"
 }
 
 # Clean build artifacts
@@ -425,20 +1161,25 @@ run() {
     print_section "Starting admin server (background)"
     "$RAGFLOW_SERVER_BINARY" --admin &
     ADMIN_PID=$!
-    trap 'kill "$ADMIN_PID" 2>/dev/null || true' EXIT INT TERM
+    # One trap for both background services: a second `trap ... EXIT INT TERM`
+    # would replace this one rather than add to it, leaving admin_server holding
+    # port 9381 after the foreground server exits. INGESTOR_PID is cleared first
+    # so a value inherited from the environment cannot be signalled during the
+    # window before the ingestor starts.
+    INGESTOR_PID=""
+    trap 'kill "$ADMIN_PID" ${INGESTOR_PID:+"$INGESTOR_PID"} 2>/dev/null || true' EXIT INT TERM
 
-    # Give admin_server a moment to bind its listening port (9383) before
+    # Give admin_server a moment to bind its listening port (9381) before
     # ragflow_server starts sending heartbeats to it.
     sleep 1
 
     print_section "Starting ingestor (background)"
     "$RAGFLOW_SERVER_BINARY" --ingestor &
     INGESTOR_PID=$!
-    trap 'kill "$INGESTOR_PID" 2>/dev/null || true' EXIT INT TERM
     sleep 1
 
     print_section "Starting RAGFlow server (foreground)"
-    "$RAGFLOW_SERVER_BINARY" -- api
+    "$RAGFLOW_SERVER_BINARY" --api
 }
 
 # Show help
@@ -453,12 +1194,32 @@ Build script for RAGFlow Go server with C++ bindings.
 OPTIONS:
     --all, -a       Build everything (C++ library + Go server) [default]
     --cpp, -c       Build only C++ static library
-    --cpp-test      Build C++ test executable (requires --cpp first)
+    --cpp-test      Build C++ test executable (builds the C++ library if needed)
     --go, -g        Build only Go server (requires C++ library to be built)
-    --test, -t      Run Go unit tests (sets up CGO env for office_oxide).
-                    Pass extra args after `--` to forward to `go test`, e.g.
-                    `$0 --test -- -run TestFoo ./internal/admin/...`
+    --test, -t      Run Go unit tests (no build tag). Sets up the CGO env and
+                    native static libs (office_oxide/pdfium/pdf_oxide) needed to
+                    build (same contract as the Go tier table in AGENTS.md).
+                    Extra args are forwarded to `go test`, e.g.
+                    `$0 --test -run TestFoo ./internal/admin/...`
+    --test-integration   Run Go tests tagged 'integration' (need real services,
+                    e.g. MySQL/MinIO/ES/Infinity/LLM). e.g.
+                    `$0 --test-integration ./internal/engine/...`
+    --test-integration-go  Run ONLY the generic 'integration' tier (MySQL/MinIO/
+                    Redis/NATS/Infinity/ES) without the model-backed native
+                    DeepDoc tests. Use this for the CI integration job, which
+                    brings up the service stack separately from the native
+                    backend job. e.g. `$0 --test-integration-go ./internal/storage/...`
+    --test-e2e           Run Go tests tagged 'e2e' (full-pipeline, heavy).
+    --test-manual        Run Go tests tagged 'manual' (very slow; local opt-in
+                    ONLY, never run in CI).
+    --test-all           Run 'integration' + 'e2e' tests (excludes 'manual').
+    --test-native        Run the in-process (Go) DeepDoc backend tests tagged
+                    'cgo integration' (needs libonnxruntime + the
+                    InfiniFlow/deepdoc model snapshot; self-skip otherwise).
+                    e.g. `$0 --test-native`
     --clean, -C     Clean all build artifacts
+    --check-ort-version  Verify the ONNX Runtime native version is declared
+                    consistently across all sources (exit 1 on mismatch).
     --run, -r       Build and run the server
     --strip, -s     Strip debug symbols from Go binaries (-ldflags="-s -w")
                     (disabled by default, useful for smaller production binaries)
@@ -469,16 +1230,21 @@ EXAMPLES:
     $0 --cpp        # Build only C++ library
     $0 --go         # Build only Go server
     $0 --cpp-test   # Build C++ test executable
-    $0 --test       # Run all Go tests
-    $0 --test -- -run TestFoo ./internal/admin/...   # Targeted Go tests
+    $0 --test       # Run all Go tests (unit tier, no build tag)
+    $0 --test -run TestFoo ./internal/admin/...      # Targeted Go tests
+    $0 --test-integration ./internal/engine/...      # integration + native tiers
+    $0 --test-integration-go ./internal/storage/...  # generic integration tier only
+    $0 --test-e2e                                 # e2e tier
+    $0 --test-manual                             # manual tier (very slow)
+    $0 --test-all                                # integration + e2e (no manual)
     $0 --run        # Build and run
     $0 --clean      # Clean build artifacts
 
 DEPENDENCIES:
     - cmake >= 4.0
-    - go >= 1.24
-    - g++ with C++17/23 support
-    - office_oxide native library (download with: uv run python3 ragflow_deps/download_deps.py)
+    - go >= 1.26.4
+    - clang++ with C++20 support
+    - office_oxide native library (download with: uv run tools/scripts/download_dev_deps.py)
     - lld (Linux only): sudo apt install lld-20 && sudo ln -s /usr/bin/ld.lld-20 /usr/bin/ld.lld
     - pcre2 development files
         - Debian/Ubuntu: libpcre2-dev
@@ -513,16 +1279,84 @@ main() {
             ;;
         --test|-t)
             check_go_deps
-            # Forward any args after `--` to `go test`.
-            if [ "${2:-}" = "--" ]; then
-                shift 2
-                run_go_tests "$@"
+            if [ "${args[1]:-}" = "--" ]; then
+                run_go_tests "${args[@]:2}"
             else
-                run_go_tests
+                run_go_tests "${args[@]:1}"
             fi
+            ;;
+        --test-integration)
+            check_go_deps
+            if [ "${args[1]:-}" = "--" ]; then
+                run_go_tests_tagged integration "${args[@]:2}"
+            else
+                run_go_tests_tagged integration "${args[@]:1}"
+            fi
+            run_native_integration_tests
+            ;;
+        --test-integration-go)
+            # Runs only the generic `integration` test tier (MySQL/MinIO/Redis/
+            # NATS/Infinity/ES/etc.) WITHOUT the model-backed native DeepDoc
+            # tests. The native tests need MODEL_DIR + the InfiniFlow/deepdoc
+            # snapshot and are covered separately by `--test-native` /
+            # `ragflow_native_backend` in CI; running them here would also force
+            # the `fetch_testdata` tag's init-time network fetch of testdata,
+            # which is undesirable in a generic CI run. Use this target for the
+            # CI integration job. e.g. `$0 --test-integration-go ./internal/storage/...`
+            check_go_deps
+            if [ "${args[1]:-}" = "--" ]; then
+                run_go_tests_tagged integration "${args[@]:2}"
+            else
+                run_go_tests_tagged integration "${args[@]:1}"
+            fi
+            ;;
+        --test-e2e)
+            check_go_deps
+            if [ "${args[1]:-}" = "--" ]; then
+                run_go_tests_tagged e2e "${args[@]:2}"
+            else
+                run_go_tests_tagged e2e "${args[@]:1}"
+            fi
+            ;;
+        --test-manual)
+            check_go_deps
+            if [ "${args[1]:-}" = "--" ]; then
+                run_go_tests_tagged manual "${args[@]:2}"
+            else
+                run_go_tests_tagged manual "${args[@]:1}"
+            fi
+            ;;
+        --test-all)
+            check_go_deps
+            if [ "${args[1]:-}" = "--" ]; then
+                run_go_tests_tagged "integration e2e" "${args[@]:2}"
+            else
+                run_go_tests_tagged "integration e2e" "${args[@]:1}"
+            fi
+            ;;
+        --test-native)
+            check_go_deps
+            if [ "${args[1]:-}" = "--" ]; then
+                pkgs=("${args[@]:2}")
+            else
+                pkgs=("${args[@]:1}")
+            fi
+            if [ "${#pkgs[@]}" -eq 0 ]; then
+                pkgs=(./internal/deepdoc/parser/pdf/inference/native_analyzer/...)
+            fi
+            # The in-process (Go) DeepDoc backend needs the .ort weights. Default
+            # MODEL_DIR to the canonical repo model dir (internal/rag/res/deepdoc) so a
+            # local run needs no MODEL_DIR export after `download_deps.py`.
+            REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+            export MODEL_DIR="${MODEL_DIR:-$REPO_ROOT/internal/rag/res/deepdoc}"
+            run_go_tests_tagged "cgo integration" "${pkgs[@]}"
+            run_native_integration_tests
             ;;
         --clean|-C)
             clean
+            ;;
+        --check-ort-version)
+            check_ort_version_consistency
             ;;
         --run|-r)
             check_cpp_deps
@@ -543,11 +1377,15 @@ main() {
             echo "Binary: $RAGFLOW_SERVER_BINARY, $RAGFLOW_CLI_BINARY"
             ;;
         *)
-            echo -e "${RED}Unknown option: $1${NC}"
+            echo -e "${RED}Unknown option: ${args[0]}${NC}"
             show_help
             exit 1
             ;;
     esac
 }
 
-main "$@"
+# Only run the build when executed directly. When sourced (e.g. by tests),
+# skip main so the version-gate helpers can be unit-tested in isolation.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    main "$@"
+fi

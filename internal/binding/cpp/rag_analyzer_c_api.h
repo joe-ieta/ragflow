@@ -40,6 +40,9 @@ void RAGAnalyzer_SetFineGrained(RAGAnalyzerHandle handle, bool fine_grained);
 // Set enable position tracking
 void RAGAnalyzer_SetEnablePosition(RAGAnalyzerHandle handle, bool enable_position);
 
+// Set the language for stemming (e.g. "English", "Dutch", "German")
+void RAGAnalyzer_SetLanguage(RAGAnalyzerHandle handle, const char* language);
+
 // Analyze text and call callback for each token
 // Returns: 0 on success, negative value on failure
 int RAGAnalyzer_Analyze(
@@ -95,7 +98,7 @@ char* RAGAnalyzer_GetTermTag(RAGAnalyzerHandle handle, const char* term);
 
 // Copy an existing RAGAnalyzer instance to create a new independent instance
 // This is useful for creating per-request analyzer instances in multi-threaded environments
-// The new instance shares the loaded dictionaries with the original but has independent internal state
+// The new instance shares the tokenizer dictionaries and owns its OpenCC converter state.
 // Returns: handle to the new analyzer instance, or NULL on failure
 RAGAnalyzerHandle RAGAnalyzer_Copy(RAGAnalyzerHandle handle);
 

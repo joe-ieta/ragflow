@@ -9,10 +9,10 @@ import {
 } from '@/components/ui/command';
 import { useListMcpServer } from '@/hooks/use-mcp-request';
 import { Operator } from '@/pages/agent/constant';
-import OperatorIcon from '@/pages/agent/operator-icon';
+import { useOwnerTenantId } from '@/pages/agent/context';
+import OperatorIcon from '@/components/operator-icon';
 import { t } from 'i18next';
 import { lowerFirst } from 'lodash';
-import { LucidePlus } from 'lucide-react';
 import { PropsWithChildren, useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useGetNodeTools, useUpdateAgentNodeTools } from './use-update-tools';
@@ -23,12 +23,18 @@ const Menus = [
     list: [
       Operator.TavilySearch,
       Operator.TavilyExtract,
+      Operator.QueritContents,
+      Operator.QueritSearch,
       Operator.Google,
       // Operator.Bing,
       Operator.DuckDuckGo,
       Operator.Wikipedia,
       Operator.SearXNG,
       Operator.KeenableSearch,
+      Operator.YouComSearch,
+      Operator.SofyaSearch,
+      Operator.Search1APISearch,
+      Operator.Search1APICrawl,
       Operator.YahooFinance,
       Operator.PubMed,
       Operator.BGPT,
@@ -70,13 +76,7 @@ function ToolCommandItem({
 }: ToolCommandItemProps & PropsWithChildren) {
   return (
     <CommandItem className="cursor-pointer" onSelect={() => toggleOption(id)}>
-      {id === Operator.Retrieval ? (
-        <span>
-          <LucidePlus className="size-4" />
-        </span>
-      ) : (
-        <Checkbox checked={isSelected} />
-      )}
+      <Checkbox checked={isSelected} />
       {children}
     </CommandItem>
   );
@@ -108,8 +108,8 @@ function useHandleSelectChange({ onChange, value }: ToolCommandProps) {
   };
 }
 
-// eslint-disable-next-line
-export function ToolCommand({ value, onChange }: ToolCommandProps) {
+// oxlint-disable-next-line
+export function ToolCommand() {
   const { t } = useTranslation();
 
   const currentValue = useGetNodeTools();
@@ -141,7 +141,8 @@ export function ToolCommand({ value, onChange }: ToolCommandProps) {
 }
 
 export function MCPCommand({ onChange, value }: ToolCommandProps) {
-  const { data } = useListMcpServer();
+  const ownerTenantId = useOwnerTenantId();
+  const { data } = useListMcpServer(ownerTenantId, Boolean(ownerTenantId));
   const { toggleOption, currentValue } = useHandleSelectChange({
     onChange,
     value,

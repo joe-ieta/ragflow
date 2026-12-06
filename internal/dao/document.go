@@ -17,10 +17,15 @@
 package dao
 
 import (
+	"context"
+	"fmt"
+	"ragflow/internal/common"
+	"ragflow/internal/dao/transaction"
 	"ragflow/internal/entity"
 	"strings"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // DocumentDAO document data access object
@@ -31,15 +36,27 @@ func NewDocumentDAO() *DocumentDAO {
 	return &DocumentDAO{}
 }
 
-// Create create document
-func (dao *DocumentDAO) Create(document *entity.Document) error {
-	return DB.Create(document).Error
+// Create document
+func (dao *DocumentDAO) Create(ctx context.Context, db *gorm.DB, document *entity.Document) error {
+	return db.WithContext(ctx).Create(document).Error
 }
 
 // GetByID get document by ID
-func (dao *DocumentDAO) GetByID(id string) (*entity.Document, error) {
+func (dao *DocumentDAO) GetByID(ctx context.Context, db *gorm.DB, id string) (*entity.Document, error) {
 	var document entity.Document
-	err := DB.First(&document, "id = ?", id).Error
+	err := db.WithContext(ctx).Take(&document, "id = ?", id).Error
+	if err != nil {
+		return nil, err
+	}
+	return &document, nil
+}
+
+// GetByIDForUpdate fetches a document while holding the row lock used to
+// serialize creation of its ingestion-run identity. Callers must use a short
+// transaction and perform no external I/O while holding the lock.
+func (dao *DocumentDAO) GetByIDForUpdate(ctx context.Context, db *gorm.DB, id string) (*entity.Document, error) {
+	var document entity.Document
+	err := db.WithContext(ctx).Clauses(clause.Locking{Strength: "UPDATE"}).Take(&document, "id = ?", id).Error
 	if err != nil {
 		return nil, err
 	}
@@ -47,11 +64,11 @@ func (dao *DocumentDAO) GetByID(id string) (*entity.Document, error) {
 }
 
 // GetByAuthorID get documents by author ID
-func (dao *DocumentDAO) GetByAuthorID(authorID string, offset, limit int) ([]*entity.Document, int64, error) {
+func (dao *DocumentDAO) GetByAuthorID(ctx context.Context, db *gorm.DB, authorID string, offset, limit int) ([]*entity.Document, int64, error) {
 	var documents []*entity.Document
 	var total int64
 
-	query := DB.Model(&entity.Document{}).Where("created_by = ?", authorID)
+	query := db.WithContext(ctx).Model(&entity.Document{}).Where("created_by = ?", authorID)
 	if err := query.Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
@@ -61,31 +78,42 @@ func (dao *DocumentDAO) GetByAuthorID(authorID string, offset, limit int) ([]*en
 }
 
 // Update update document
-func (dao *DocumentDAO) Update(document *entity.Document) error {
-	return DB.Save(document).Error
+func (dao *DocumentDAO) Update(ctx context.Context, db *gorm.DB, document *entity.Document) error {
+	return db.WithContext(ctx).Save(document).Error
 }
 
 // UpdateByID updates document by ID with the given fields
-func (dao *DocumentDAO) UpdateByID(id string, updates map[string]interface{}) error {
-	return DB.Model(&entity.Document{}).Where("id = ?", id).Updates(updates).Error
+func (dao *DocumentDAO) UpdateByID(ctx context.Context, db *gorm.DB, id string, updates map[string]interface{}) error {
+	return db.WithContext(ctx).Model(&entity.Document{}).Where("id = ?", id).Updates(updates).Error
+}
+
+// IncrementCounts atomically increments chunk_num, token_num, and process_duration for a document
+func (dao *DocumentDAO) IncrementCounts(ctx context.Context, db *gorm.DB, id string, kbID string, chunkNum int64, tokenNum int64, duration float64) error {
+	return db.WithContext(ctx).Model(&entity.Document{}).
+		Where("id = ? AND kb_id = ?", id, kbID).
+		Updates(map[string]interface{}{
+			"chunk_num":        gorm.Expr("chunk_num + ?", chunkNum),
+			"token_num":        gorm.Expr("token_num + ?", tokenNum),
+			"process_duration": gorm.Expr("process_duration + ?", duration),
+		}).Error
 }
 
 // Delete hard-deletes document by ID. Returns rows affected.
-func (dao *DocumentDAO) Delete(id string) (int64, error) {
-	result := DB.Where("id = ?", id).Delete(&entity.Document{})
+func (dao *DocumentDAO) Delete(ctx context.Context, db *gorm.DB, id string) (int64, error) {
+	result := db.WithContext(ctx).Where("id = ?", id).Delete(&entity.Document{})
 	return result.RowsAffected, result.Error
 }
 
-// List list documents
-func (dao *DocumentDAO) List(offset, limit int) ([]*entity.Document, int64, error) {
+// List documents
+func (dao *DocumentDAO) List(ctx context.Context, db *gorm.DB, offset, limit int) ([]*entity.Document, int64, error) {
 	var documents []*entity.Document
 	var total int64
 
-	if err := DB.Model(&entity.Document{}).Count(&total).Error; err != nil {
+	if err := db.WithContext(ctx).Model(&entity.Document{}).Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
 
-	err := DB.Preload("Author").Offset(offset).Limit(limit).Find(&documents).Error
+	err := db.WithContext(ctx).Preload("Author").Offset(offset).Limit(limit).Find(&documents).Error
 	return documents, total, err
 }
 
@@ -108,8 +136,8 @@ type DocumentListOptions struct {
 }
 
 // ListByKBID list documents by knowledge base ID
-func (dao *DocumentDAO) ListByKBID(kbID, keywords string, offset, limit int) ([]*entity.DocumentListItem, int64, error) {
-	return dao.ListByKBIDWithOptions(DocumentListOptions{
+func (dao *DocumentDAO) ListByKBID(ctx context.Context, db *gorm.DB, kbID, keywords string, offset, limit int) ([]*entity.DocumentListItem, int64, error) {
+	return dao.ListByKBIDWithOptions(ctx, db, DocumentListOptions{
 		KbID:     kbID,
 		Keywords: keywords,
 		OrderBy:  "create_time",
@@ -119,26 +147,79 @@ func (dao *DocumentDAO) ListByKBID(kbID, keywords string, offset, limit int) ([]
 	})
 }
 
+const latestIngestionTaskJoin = `LEFT JOIN ingestion_task ON ingestion_task.document_id = document.id
+	AND NOT EXISTS (
+		SELECT 1
+		FROM ingestion_task newer_ingestion_task
+		WHERE newer_ingestion_task.document_id = ingestion_task.document_id
+		  AND (
+			COALESCE(newer_ingestion_task.create_time, 0) > COALESCE(ingestion_task.create_time, 0)
+			OR (
+				COALESCE(newer_ingestion_task.create_time, 0) = COALESCE(ingestion_task.create_time, 0)
+				AND newer_ingestion_task.id > ingestion_task.id
+			)
+		  )
+	)`
+
+func buildDocumentListIngestionStatusExpression(db *gorm.DB) string {
+	const taskStatus = "COALESCE(NULLIF(ingestion_task.status, ''), 'UNSTART')"
+	if !db.Migrator().HasColumn(&entity.Document{}, "run") {
+		return taskStatus
+	}
+
+	return `CASE
+		WHEN ingestion_task.id IS NOT NULL THEN ` + taskStatus + `
+		WHEN document.run = '1' THEN 'RUNNING'
+		WHEN document.run = '2' THEN 'STOPPED'
+		WHEN document.run = '3' THEN 'COMPLETED'
+		WHEN document.run = '4' THEN 'FAILED'
+		WHEN document.run = '5' THEN 'SCHEDULED'
+		ELSE 'UNSTART'
+	END`
+}
+
+// documentCircuit projects opts onto the query circuit so every document query
+// agrees on what "this request can match nothing" means.
+func (opts DocumentListOptions) documentCircuit() transaction.DocumentQueryCircuit {
+	return transaction.NewDocumentQueryCircuit(opts.DocIDFilterApplied, opts.DocIDs)
+}
+
 // ListByKBIDWithOptions lists documents by knowledge base ID with filters.
-func (dao *DocumentDAO) ListByKBIDWithOptions(opts DocumentListOptions) ([]*entity.DocumentListItem, int64, error) {
+func (dao *DocumentDAO) ListByKBIDWithOptions(ctx context.Context, db *gorm.DB, opts DocumentListOptions) ([]*entity.DocumentListItem, int64, error) {
+	if opts.documentCircuit().IsCircuitOpen() {
+		return nil, 0, nil
+	}
+
 	var documents []*entity.DocumentListItem
 	var total int64
+	ingestionStatus := buildDocumentListIngestionStatusExpression(db)
 
-	listQuery := DB.Table("document").
-		Select(`document.*, user_canvas.title as pipeline_name, user.nickname`).
+	// Historical retries can leave multiple ingestion tasks per document. Keep
+	// only the newest row, with ID as a deterministic tie-breaker for equal
+	// create times. This ordering must match IngestionTaskDAO's task lookups.
+	listQuery := db.WithContext(ctx).Table("document").
+		Select(`document.*, user_canvas.title as pipeline_name, user.nickname, ` + ingestionStatus + ` as ingestion_status, ingestion_task.pipeline_log_id as pipeline_log_id`).
 		Joins("JOIN file2document ON file2document.document_id = document.id").
 		Joins("JOIN file ON file.id = file2document.file_id").
 		Joins("LEFT JOIN user_canvas ON document.pipeline_id = user_canvas.id").
-		Joins("LEFT JOIN user ON document.created_by = user.id")
+		Joins("LEFT JOIN user ON document.created_by = user.id").
+		Joins(latestIngestionTaskJoin)
 
-	listQuery = applyDocumentListFilters(listQuery, opts, true)
-	countQuery := applyDocumentListFilters(DB.Model(&entity.Document{}), opts, false)
+	countQuery := db.WithContext(ctx).Table("document").
+		Joins("JOIN file2document ON file2document.document_id = document.id").
+		Joins("JOIN file ON file.id = file2document.file_id")
+	if len(opts.RunStatuses) > 0 {
+		countQuery = countQuery.Joins(latestIngestionTaskJoin)
+	}
+
+	listQuery = applyDocumentListFilters(listQuery, opts, true, ingestionStatus)
+	countQuery = applyDocumentListFilters(countQuery, opts, true, ingestionStatus)
 
 	if err := countQuery.Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
 
-	orderBy := documentListOrderColumn(opts.OrderBy)
+	orderBy := documentListOrderColumn(opts.OrderBy, ingestionStatus)
 	if opts.Desc {
 		orderBy += " DESC"
 	} else {
@@ -154,56 +235,73 @@ func (dao *DocumentDAO) ListByKBIDWithOptions(opts DocumentListOptions) ([]*enti
 }
 
 // GetFilterByKBID returns aggregate filter counts for documents in a dataset.
-func (dao *DocumentDAO) GetFilterByKBID(opts DocumentListOptions) (map[string]interface{}, int64, error) {
-	var rows []struct {
-		ID     string  `gorm:"column:id"`
-		Run    *string `gorm:"column:run"`
-		Suffix string  `gorm:"column:suffix"`
+func (dao *DocumentDAO) GetFilterByKBID(ctx context.Context, db *gorm.DB, opts DocumentListOptions) (map[string]interface{}, int64, error) {
+	if circuit := opts.documentCircuit(); circuit.IsCircuitOpen() {
+		return circuit.CircuitOpenFilters(), 0, nil
 	}
 
-	query := DB.Table("document").
-		Select("document.id, document.run, document.suffix").
+	var rows []struct {
+		ID              string  `gorm:"column:id"`
+		IngestionStatus *string `gorm:"column:ingestion_status"`
+		Suffix          string  `gorm:"column:suffix"`
+	}
+	ingestionStatus := buildDocumentListIngestionStatusExpression(db)
+
+	query := db.WithContext(ctx).Table("document").
+		Select("document.id, " + ingestionStatus + " as ingestion_status, document.suffix").
 		Joins("JOIN file2document ON file2document.document_id = document.id").
-		Joins("JOIN file ON file.id = file2document.file_id")
-	query = applyDocumentListFilters(query, opts, true)
+		Joins("JOIN file ON file.id = file2document.file_id").
+		Joins(latestIngestionTaskJoin)
+	query = applyDocumentListFilters(query, opts, true, ingestionStatus)
 
 	if err := query.Scan(&rows).Error; err != nil {
 		return nil, 0, err
 	}
 
 	suffixCounter := map[string]int64{}
-	runStatusCounter := map[string]int64{}
+	statusCounter := map[string]int64{}
 	for _, row := range rows {
 		if row.Suffix != "" {
 			suffixCounter[row.Suffix]++
 		}
-		if row.Run != nil {
-			runStatusCounter[*row.Run]++
+		status := "UNSTART"
+		if row.IngestionStatus != nil && *row.IngestionStatus != "" {
+			status = *row.IngestionStatus
 		}
+		statusCounter[status]++
 	}
 
 	return map[string]interface{}{
-		"suffix":     suffixCounter,
-		"run_status": runStatusCounter,
-		"metadata":   map[string]interface{}{},
+		"suffix":           suffixCounter,
+		"ingestion_status": statusCounter,
+		"metadata":         map[string]interface{}{},
 	}, int64(len(rows)), nil
 }
 
 // ListIDsByKBIDWithOptions lists matching document IDs without pagination.
-func (dao *DocumentDAO) ListIDsByKBIDWithOptions(opts DocumentListOptions) ([]string, error) {
+func (dao *DocumentDAO) ListIDsByKBIDWithOptions(ctx context.Context, db *gorm.DB, opts DocumentListOptions) ([]string, error) {
+	if opts.documentCircuit().IsCircuitOpen() {
+		return nil, nil
+	}
+
 	var ids []string
-	query := DB.Table("document").
+	var ingestionStatus string
+	query := db.WithContext(ctx).Table("document").
 		Select("document.id").
 		Joins("JOIN file2document ON file2document.document_id = document.id").
 		Joins("JOIN file ON file.id = file2document.file_id")
-	query = applyDocumentListFilters(query, opts, true)
+	if len(opts.RunStatuses) > 0 {
+		ingestionStatus = buildDocumentListIngestionStatusExpression(db)
+		query = query.Joins(latestIngestionTaskJoin)
+	}
+	query = applyDocumentListFilters(query, opts, true, ingestionStatus)
 	if err := query.Scan(&ids).Error; err != nil {
 		return nil, err
 	}
 	return ids, nil
 }
 
-func applyDocumentListFilters(query *gorm.DB, opts DocumentListOptions, qualified bool) *gorm.DB {
+func applyDocumentListFilters(query *gorm.DB, opts DocumentListOptions, qualified bool, ingestionStatus string) *gorm.DB {
 	column := func(name string) string {
 		if qualified {
 			return "document." + name
@@ -216,7 +314,7 @@ func applyDocumentListFilters(query *gorm.DB, opts DocumentListOptions, qualifie
 		query = query.Where("LOWER("+column("name")+") LIKE ?", "%"+strings.ToLower(strings.TrimSpace(opts.Keywords))+"%")
 	}
 	if len(opts.RunStatuses) > 0 {
-		query = query.Where(column("run")+" IN ?", opts.RunStatuses)
+		query = query.Where("("+ingestionStatus+") IN ?", opts.RunStatuses)
 	}
 	if len(opts.Types) > 0 {
 		query = query.Where(column("type")+" IN ?", opts.Types)
@@ -227,23 +325,19 @@ func applyDocumentListFilters(query *gorm.DB, opts DocumentListOptions, qualifie
 	if opts.Name != "" {
 		query = query.Where(column("name")+" = ?", opts.Name)
 	}
-	if opts.DocIDFilterApplied {
-		if len(opts.DocIDs) == 0 {
-			query = query.Where("1 = 0")
-		} else {
-			query = query.Where(column("id")+" IN ?", opts.DocIDs)
-		}
+	// The document ID clause is not gated on DocIDFilterApplied here: with the
+	// flag false and IDs present, applying them narrows the query instead of
+	// silently widening it, which is the safe direction to fail in.
+	if len(opts.DocIDs) > 0 {
+		query = query.Where(column("id")+" IN ?", opts.DocIDs)
 	}
-	if opts.CreateTimeFrom > 0 {
-		query = query.Where(column("create_time")+" >= ?", opts.CreateTimeFrom)
-	}
-	if opts.CreateTimeTo > 0 {
-		query = query.Where(column("create_time")+" <= ?", opts.CreateTimeTo)
-	}
+	// Note: create_time_from / create_time_to are NOT applied at DB level.
+	// They are filtered post-query in the handler so total reflects the
+	// unfiltered count, matching the Python API contract.
 	return query
 }
 
-func documentListOrderColumn(orderBy string) string {
+func documentListOrderColumn(orderBy, ingestionStatus string) string {
 	switch orderBy {
 	case "update_time":
 		return "document.update_time"
@@ -253,19 +347,19 @@ func documentListOrderColumn(orderBy string) string {
 		return "document.size"
 	case "type":
 		return "document.type"
-	case "run":
-		return "document.run"
+	case "run", "ingestion_status":
+		return ingestionStatus
 	default:
 		return "document.create_time"
 	}
 }
 
 // GetByKBID retrieves all documents in a knowledge base ordered by create time.
-func (dao *DocumentDAO) GetByKBID(kbID string) ([]*entity.Document, int64, error) {
+func (dao *DocumentDAO) GetByKBID(ctx context.Context, db *gorm.DB, kbID string) ([]*entity.Document, int64, error) {
 	var documents []*entity.Document
 	var total int64
 
-	query := DB.Model(&entity.Document{}).Where("kb_id = ?", kbID)
+	query := db.WithContext(ctx).Model(&entity.Document{}).Where("kb_id = ?", kbID)
 	if err := query.Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
@@ -276,7 +370,7 @@ func (dao *DocumentDAO) GetByKBID(kbID string) ([]*entity.Document, int64, error
 
 // GetChunkingConfig returns the document, dataset, and tenant fields used to
 // build a parsing task digest, mirroring DocumentService.get_chunking_config.
-func (dao *DocumentDAO) GetChunkingConfig(docID string) (map[string]interface{}, error) {
+func (dao *DocumentDAO) GetChunkingConfig(ctx context.Context, db *gorm.DB, docID string) (map[string]interface{}, error) {
 	var row struct {
 		ID           string         `gorm:"column:id"`
 		KbID         string         `gorm:"column:kb_id"`
@@ -292,7 +386,7 @@ func (dao *DocumentDAO) GetChunkingConfig(docID string) (map[string]interface{},
 		LLMID        string         `gorm:"column:llm_id"`
 	}
 
-	err := DB.Table("document").
+	err := db.WithContext(ctx).Table("document").
 		Select(`
 			document.id,
 			document.kb_id,
@@ -303,12 +397,13 @@ func (dao *DocumentDAO) GetChunkingConfig(docID string) (map[string]interface{},
 			knowledgebase.language,
 			knowledgebase.embd_id,
 			tenant.id AS tenant_id,
-			tenant.img2txt_id,
-			tenant.asr_id,
-			tenant.llm_id
+			user_tenant.img2txt_id,
+			user_tenant.asr_id,
+			user_tenant.llm_id
 		`).
 		Joins("JOIN knowledgebase ON document.kb_id = knowledgebase.id").
 		Joins("JOIN tenant ON knowledgebase.tenant_id = tenant.id").
+		Joins("LEFT JOIN user_tenant ON user_tenant.id = (SELECT id FROM user_tenant WHERE tenant_id = tenant.id AND status = '1' AND (role = 'owner' OR user_id = tenant.id) ORDER BY CASE WHEN role = 'owner' THEN 0 ELSE 1 END LIMIT 1)").
 		Where("document.id = ?", docID).
 		Take(&row).Error
 	if err != nil {
@@ -340,19 +435,13 @@ func (dao *DocumentDAO) GetChunkingConfig(docID string) (map[string]interface{},
 	return config, nil
 }
 
-// DeleteByTenantID deletes all documents by tenant ID (hard delete)
-func (dao *DocumentDAO) DeleteByTenantID(tenantID string) (int64, error) {
-	result := DB.Unscoped().Where("tenant_id = ?", tenantID).Delete(&entity.Document{})
-	return result.RowsAffected, result.Error
-}
-
 // GetAllDocIDsByKBIDs gets all document IDs by knowledge base IDs
-func (dao *DocumentDAO) GetAllDocIDsByKBIDs(kbIDs []string) ([]map[string]string, error) {
+func (dao *DocumentDAO) GetAllDocIDsByKBIDs(ctx context.Context, db *gorm.DB, kbIDs []string) ([]map[string]string, error) {
 	var docs []struct {
 		ID   string `gorm:"column:id"`
 		KbID string `gorm:"column:kb_id"`
 	}
-	err := DB.Model(&entity.Document{}).Select("id, kb_id").Where("kb_id IN ?", kbIDs).Find(&docs).Error
+	err := db.WithContext(ctx).Model(&entity.Document{}).Select("id, kb_id").Where("kb_id IN ?", kbIDs).Find(&docs).Error
 	if err != nil {
 		return nil, err
 	}
@@ -364,29 +453,52 @@ func (dao *DocumentDAO) GetAllDocIDsByKBIDs(kbIDs []string) ([]map[string]string
 	return result, nil
 }
 
+// ListParserConfigsByKBIDs returns each dataset's distinct document
+// parser_config that declares a tag source file, keyed by dataset ID.
+//
+// Because parser_config is a LONGTEXT column and also carries per-document
+// state such as page ranges, an unconstrained DISTINCT across all documents
+// forces disk temporary tables and filesort over large JSON blobs. Filtering
+// by `parser_config LIKE '%tag_file_id%'` drops the vast majority of
+// documents that carry no tag configuration before distinct deduplication,
+// avoiding OOM and slow queries on large datasets.
+func (dao *DocumentDAO) ListParserConfigsByKBIDs(ctx context.Context, db *gorm.DB, kbIDs []string) (map[string][]entity.JSONMap, error) {
+	if len(kbIDs) == 0 {
+		return nil, nil
+	}
+	var rows []struct {
+		KbID         string         `gorm:"column:kb_id"`
+		ParserConfig entity.JSONMap `gorm:"column:parser_config;type:longtext"`
+	}
+	query := db.WithContext(ctx).Table("document").
+		Distinct("kb_id", "parser_config").
+		Where("kb_id IN ?", kbIDs)
+	if db.Dialector.Name() == "sqlite" {
+		query = query.Where("CAST(parser_config AS TEXT) LIKE '%tag_file_id%'")
+	} else {
+		query = query.Where("parser_config LIKE '%tag_file_id%'")
+	}
+	if err := query.Find(&rows).Error; err != nil {
+		return nil, err
+	}
+
+	result := make(map[string][]entity.JSONMap, len(kbIDs))
+	for _, row := range rows {
+		if len(row.ParserConfig) == 0 {
+			continue
+		}
+		result[row.KbID] = append(result[row.KbID], row.ParserConfig)
+	}
+	return result, nil
+}
+
 // GetByIDs retrieves documents by multiple IDs
-func (dao *DocumentDAO) GetByIDs(ids []string) ([]*entity.Document, error) {
+func (dao *DocumentDAO) GetByIDs(ctx context.Context, db *gorm.DB, ids []string) ([]*entity.Document, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
 	var documents []*entity.Document
-	err := DB.Where("id IN ?", ids).Find(&documents).Error
-	if err != nil {
-		return nil, err
-	}
-	return documents, nil
-}
-
-// GetByIDsAndTenantIDs retrieves documents by IDs scoped to knowledgebase owners.
-func (dao *DocumentDAO) GetByIDsAndTenantIDs(ids, tenantIDs []string) ([]*entity.Document, error) {
-	if len(ids) == 0 || len(tenantIDs) == 0 {
-		return nil, nil
-	}
-	var documents []*entity.Document
-	err := DB.Model(&entity.Document{}).
-		Joins("JOIN knowledgebase ON document.kb_id = knowledgebase.id").
-		Where("document.id IN ? AND knowledgebase.tenant_id IN ? AND knowledgebase.status = ?", ids, tenantIDs, string(entity.StatusValid)).
-		Find(&documents).Error
+	err := db.WithContext(ctx).Model(&entity.Document{}).Where("id IN ?", ids).Find(&documents).Error
 	if err != nil {
 		return nil, err
 	}
@@ -394,23 +506,49 @@ func (dao *DocumentDAO) GetByIDsAndTenantIDs(ids, tenantIDs []string) ([]*entity
 }
 
 // GetByDocumentIDAndDatasetID retrieves a document by document ID and dataset/KB ID.
-func (dao *DocumentDAO) GetByDocumentIDAndDatasetID(documentID, datasetID string) (*entity.Document, error) {
+func (dao *DocumentDAO) GetByDocumentIDAndDatasetID(ctx context.Context, db *gorm.DB, documentID, datasetID string) (*entity.Document, error) {
 	var document entity.Document
-	err := DB.Where("id = ? AND kb_id = ?", documentID, datasetID).First(&document).Error
+	err := db.WithContext(ctx).Where("id = ? AND kb_id = ?", documentID, datasetID).First(&document).Error
 	return &document, err
 }
 
-// CountByTenantID counts documents by tenant ID
-func (dao *DocumentDAO) CountByTenantID(tenantID string) (int64, error) {
+// CountByTenantID counts documents belonging to datasets owned by a tenant.
+func (dao *DocumentDAO) CountByTenantID(ctx context.Context, db *gorm.DB, tenantID string) (int64, error) {
 	var count int64
-	err := DB.Model(&entity.Document{}).Where("created_by = ?", tenantID).Count(&count).Error
+	err := db.WithContext(ctx).Model(&entity.Document{}).
+		Joins("JOIN knowledgebase ON knowledgebase.id = document.kb_id").
+		Where("knowledgebase.tenant_id = ?", tenantID).
+		Count(&count).Error
+	return count, err
+}
+
+// CountByUserID counts documents attributed to a user. created_by may contain
+// either a user ID or a tenant ID, so it is not a reliable user scope.
+func (dao *DocumentDAO) CountByUserID(ctx context.Context, db *gorm.DB, userID string) (int64, error) {
+	var count int64
+	err := db.WithContext(ctx).Model(&entity.Document{}).
+		Where("user_id = ?", userID).
+		Count(&count).Error
+	return count, err
+}
+
+// CountByKBAndSourceTypes counts documents from the selected sources in one dataset.
+func (dao *DocumentDAO) CountByKBAndSourceTypes(ctx context.Context, db *gorm.DB, kbID string, sourceTypes []string) (int64, error) {
+	if len(sourceTypes) == 0 {
+		return 0, nil
+	}
+
+	var count int64
+	err := db.WithContext(ctx).Model(&entity.Document{}).
+		Where("kb_id = ? AND source_type IN ?", kbID, sourceTypes).
+		Count(&count).Error
 	return count, err
 }
 
 // SumSizeByDatasetID returns the total document size for a dataset.
-func (dao *DocumentDAO) SumSizeByDatasetID(datasetID string) (int64, error) {
+func (dao *DocumentDAO) SumSizeByDatasetID(ctx context.Context, db *gorm.DB, datasetID string) (int64, error) {
 	var total int64
-	err := DB.Model(&entity.Document{}).
+	err := db.WithContext(ctx).Model(&entity.Document{}).
 		Select("COALESCE(SUM(size), 0)").
 		Where("kb_id = ?", datasetID).
 		Scan(&total).Error
@@ -419,7 +557,7 @@ func (dao *DocumentDAO) SumSizeByDatasetID(datasetID string) (int64, error) {
 
 // GetParsingStatusByKBID aggregates document parsing status counts for a
 // dataset, mirroring DocumentService.get_parsing_status_by_kb_ids in Python.
-func (dao *DocumentDAO) GetParsingStatusByKBID(kbID string) (map[string]int64, error) {
+func (dao *DocumentDAO) GetParsingStatusByKBID(ctx context.Context, db *gorm.DB, kbID string) (map[string]int64, error) {
 	result := map[string]int64{
 		"unstart_count": 0,
 		"running_count": 0,
@@ -429,49 +567,48 @@ func (dao *DocumentDAO) GetParsingStatusByKBID(kbID string) (map[string]int64, e
 	}
 
 	var rows []struct {
-		Run *string `gorm:"column:run"`
-		Cnt int64   `gorm:"column:cnt"`
+		Status *string `gorm:"column:status"`
+		Cnt    int64   `gorm:"column:cnt"`
 	}
-	err := DB.Model(&entity.Document{}).
-		Select("run, COUNT(id) as cnt").
-		Where("kb_id = ?", kbID).
-		Group("run").
+	err := db.WithContext(ctx).Table("document").
+		Select("ingestion_task.status, COUNT(document.id) as cnt").
+		Joins(latestIngestionTaskJoin).
+		Where("document.kb_id = ?", kbID).
+		Group("ingestion_task.status").
 		Scan(&rows).Error
 	if err != nil {
 		return nil, err
 	}
 
-	statusFieldMap := map[string]string{
-		string(entity.TaskStatusUnstart): "unstart_count",
-		string(entity.TaskStatusRunning): "running_count",
-		string(entity.TaskStatusCancel):  "cancel_count",
-		string(entity.TaskStatusDone):    "done_count",
-		string(entity.TaskStatusFail):    "fail_count",
-	}
 	for _, row := range rows {
-		if row.Run == nil {
+		if row.Status == nil || *row.Status == "" {
+			result["unstart_count"] += row.Cnt
 			continue
 		}
-		if field, ok := statusFieldMap[*row.Run]; ok {
-			result[field] = row.Cnt
+		switch *row.Status {
+		case common.CREATED, common.SCHEDULED:
+			result["unstart_count"] += row.Cnt
+		case common.RUNNING, common.STOPPING:
+			result["running_count"] += row.Cnt
+		case common.STOPPED:
+			result["cancel_count"] += row.Cnt
+		case common.COMPLETED:
+			result["done_count"] += row.Cnt
+		case common.FAILED:
+			result["fail_count"] += row.Cnt
+		default:
+			common.Warn(fmt.Sprintf("GetParsingStatusByKBID: unrecognized task status %q for dataset %s (count: %d)", *row.Status, kbID, row.Cnt))
 		}
 	}
 	return result, nil
 }
 
-func (dao *DocumentDAO) GetByNameAndKBID(name, kbID string) ([]*entity.Document, error) {
-	var docs []*entity.Document
-	err := DB.Where("name = ? AND kb_id = ?", name, kbID).Find(&docs).Error
-	return docs, err
-}
-
-// ListNamesByKbID returns every document name in a dataset, used to compute a
-// non-colliding upload filename (mirrors Python duplicate_name).
-func (dao *DocumentDAO) ListNamesByKbID(kbID string) ([]string, error) {
-	var names []string
-	err := DB.Model(&entity.Document{}).Where("kb_id = ?", kbID).Pluck("name", &names).Error
-	if err != nil {
-		return nil, err
-	}
-	return names, nil
+// NameExistsInKB reports whether a document with the given name already
+// exists in the dataset, comparing names case-insensitively.
+func (dao *DocumentDAO) NameExistsInKB(ctx context.Context, db *gorm.DB, kbID, name string) (bool, error) {
+	var count int64
+	err := db.WithContext(ctx).Model(&entity.Document{}).
+		Where("LOWER(name) = LOWER(?) AND kb_id = ?", name, kbID).
+		Count(&count).Error
+	return count > 0, err
 }
