@@ -21,7 +21,7 @@ Use this file as the local operating guide for the current codebase. Prefer the 
 - Keep refactors centered on the owning abstraction, not on adjacent compatibility layers.
 
 ## Current stack
-- Backend: Go implements the API, admin, ingestor, and syncer modes in `cmd/ragflow_server.go`; the CLI runs from `cmd/ragflow-cli.go`. The Docker entrypoint starts the Go services according to its command-line flags, and the frontend development server uses fixed Go backend proxy routes.
+- Backend: The OSS entrypoint `cmd/ragflow_server.go` runs Admin, API, Ingestor, Syncer, and Chatter in one Go process by default. Standalone startup applies pending database migrations and initializes the superuser. The Docker entrypoint starts the Go server, the frontend development server proxies to the Go backend, and the CLI runs from `cmd/ragflow-cli.go`.
 - Frontend: React + TypeScript + Vite in `web/`. When working under `web/`, read and follow `web/AGENTS.md` for frontend conventions.
 - The Go module contains the server, ingestion, parsing, agent runtime, CLI, and supporting services.
 - Runtime services commonly include MySQL/PostgreSQL, Kvrocks, NATS JetStream, MinIO, ClickHouse, and Elasticsearch/Infinity/OpenSearch depending on configuration.
@@ -30,7 +30,7 @@ Use this file as the local operating guide for the current codebase. Prefer the 
 - Implement server features in Go and use the Go API from the frontend. Python remains in the client SDK, resource preparation, hooks, and test tooling.
 
 ## Code Layout to Expect
-- `cmd/ragflow_server.go`: Go entrypoint for the API, admin, ingestor, and syncer modes (`--api`, `--admin`, `--ingestor`, `--syncer`).
+- `cmd/ragflow_server.go`: single-process OSS Go server entrypoint. It also supports individual service modes and a migration-only mode (`--migrate`). DeepDoc runs in-process by default.
 - `cmd/ragflow-cli.go`: Go CLI entrypoint.
 - `internal/`: main Go application code. Important subtrees:
 - `internal/agent/`: Go agent runtime, canvas execution, components, tool bindings, workflow helpers.
@@ -38,6 +38,7 @@ Use this file as the local operating guide for the current codebase. Prefer the 
 - `internal/binding/cpp/`: C++ tokenizer binding built by `build.sh` for the Go server.
 - `internal/cli/`: CLI parsing, HTTP transport, command execution, response formatting.
 - `internal/dao/`: Go data-access layer and persistence-facing helpers.
+- `internal/migration/`: explicit metadata migrations and the entry point for the historical baseline. Use `ragflow_server --migrate` for schema changes and upgrade backfills.
 - `internal/deepdoc/`: Go DeepDOC integrations, especially native-backed PDF/DOCX parsing.
 - `internal/engine/`: search/index backends such as Elasticsearch and Infinity.
 - `internal/entity/`: shared Go entities and model definitions.
@@ -74,16 +75,28 @@ Enterprise-only code lives in the downstream enterprise repository, never here: 
 - A capability that is absent from this tree altogether needs no stub: the downstream repository carries that file and its build tag on its own.
 - Keep stubs minimal: when shared code calls several enterprise functions in a row, collapse them into one entry point instead of stubbing each one.
 - Review every stub from the caller's side: it returns a zero value or an error, and the open-source build still has to behave correctly — the call site needs the fallback that keeps normal operation intact.
-- Never inline enterprise content into a shared file (a config section, an environment variable, a frontend module). The edition is selected by build tags or by an environment variable, and the enterprise repository ships the counterpart file.
+- Never inline enterprise content into a shared file (a config section, an environment variable, a frontend module). The edition is selected by build tags, directory aliases, or an environment variable, and the enterprise repository ships the counterpart file.
+- The frontend follows the same naming split: OSS no-op modules live under `web/src/ee-stub/`, shared imports stay `@/ee/...`, and directory-level aliases resolve them to the stubs. The enterprise repository keeps real implementations under `web/src/ee/`.
 - Both trees must build: this one with `bash build.sh --go`, the enterprise one with `RAGFLOW_GO_TAGS=ee bash build.sh --go`.
 - New tests are Go tests run through `bash build.sh --test`, never pytest. Integration and system tests must exercise the real implementation — no mocks or stubs of the code under test.
+
+### Desktop vs. server split
+The `desktop` build tag selects the single-process desktop product, not an edition, and it never goes through `_stub.go` — that suffix is reserved for the open-source/enterprise split above.
+
+- Desktop-only code lives in `*_desktop.go` carrying `//go:build desktop`; the server counterpart lives in `*_default.go` carrying `//go:build !desktop`. Do not invent a third naming scheme.
+- The pair names the feature, not the variant: `cmd/ui_desktop.go` + `cmd/ui_default.go`, `internal/webui/assets_desktop.go` + `internal/webui/assets_default.go`, `internal/engine/backends_desktop.go` + `internal/engine/backends_default.go`, `internal/server/bootstrap/config_desktop.go` + `internal/server/bootstrap/config_default.go`.
+- `desktop` and `default` are not implicit GOOS/GOARCH suffixes, so every one of these files needs the explicit `//go:build` line.
+- A whole package that only exists for the desktop build (e.g. `internal/desktop/`) needs no counterpart file.
+- Keep both sides compiling: `go vet ./cmd ./internal/server/bootstrap` plus the same with `-tags desktop`.
 
 ## GORM query traps
 - **Never pass a bare string ID as the second argument to `Take`/`First`** (e.g. `Take(&x, id)`). Under GORM v1.25.7 a non-numeric string is treated as a raw SQL condition and concatenated into the `WHERE` clause: `Take(&x, "88b17c7a...")` emits `WHERE 88b17c7a... LIMIT 1`, which MySQL rejects with `Error 1054 (42S22): Unknown column '...' in 'where clause'`. Only strings that parse via `strconv.Atoi` are treated as primary-key values, so this bug is invisible for integer IDs and catastrophic for UUID primary keys. Always bind explicitly: `Take(&x, "id = ?", id)` or `Where("id = ?", id).Take(&x)`.
 - When you change a query form across many files, verify the generated SQL with a `Session(&gorm.Session{DryRun: true})` probe before relying on it. A passing unit test with no rows and a broken `WHERE` clause look identical unless the SQL is inspected.
 
 ## Database migrations
-- Use `internal/entity/` and `internal/dao/migration.go` for the server schema. Check existing indexes by column set and use named `uniqueIndex` tags for single-column uniqueness.
+- Define the server schema in `internal/entity/` and manage migration steps in `internal/migration/`. Check existing indexes by column set and use named `uniqueIndex` tags for single-column uniqueness.
+- Run `ragflow_server --migrate` before starting individual services against a database that needs migration.
+- Update the [database change log](docs/administrator/upgrade_and_migration/database_change_log.md) when changing migration steps, execution order, or version gates.
 - Follow the [official v0-to-v1 migration guide](docs/administrator/upgrade_and_migration/upgrade_from_v0_to_v1.md) before deploying against existing data.
 
 ## Go Test Tiers
@@ -153,7 +166,7 @@ npm run type-check
 - For backend changes, first run package-scoped `bash build.sh --test ./path/to/package/...`. Run the integration or e2e tier when the changed behavior needs real services or a full pipeline.
 - For frontend changes, prefer the touched-package lint, type-check, or test command.
 - Do not default to raw `go test`, `go build`, or IDE Run/Debug for Go in this repo. They often miss the required CGO flags and native static libraries (`office_oxide`, `pdfium-static`, `pdf_oxide`) that `build.sh` wires correctly.
-- After a Go build, execute the resulting binary's help command for each changed server mode; a successful link alone does not prove the binary starts. On this host, the original `build.sh` selected default LLD 18 and produced binaries that crashed before Go `main`; linking with LLD 20 started successfully. Verify the linker actually selected on Linux before trusting a new binary.
+- After a Go build, execute the resulting binary's help command; a successful link alone does not prove the binary starts. On this host, the original `build.sh` selected default LLD 18 and produced binaries that crashed before Go `main`; linking with LLD 20 started successfully. Verify the linker actually selected on Linux before trusting a new binary.
 - If Go native builds fail, inspect `build.sh` and `internal/development.md` before changing code. Common environment issues are missing downloaded native dependencies or an incompatible `ld.lld` on Linux.
 
 ## Git Hooks and Release Packaging
